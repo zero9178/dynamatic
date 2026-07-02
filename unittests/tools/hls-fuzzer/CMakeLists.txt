@@ -1,11 +1,15 @@
 add_executable(
   hls-fuzzer-unit-tests
   TEST_SUITE.cpp
+  ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/CFGComplexityStatistic.cpp
 )
 target_link_libraries(
   hls-fuzzer-unit-tests
   PRIVATE
   DynamaticHLSFuzzer
+  LLVMCore
+  LLVMAnalysis
+  LLVMIRReader
   GTest::gtest_main
 )
 

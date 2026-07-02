@@ -8,19 +8,32 @@ constexpr std::string_view EXECUTE_SCRIPT = "execute.sh";
 constexpr std::string_view SHELL = "bash";
 
 dynamatic::AbstractWorker::VerificationResult
-dynamatic::performDifferentialTesting(const std::filesystem::path &sourceFile,
-                                      llvm::StringRef dynamaticPath,
-                                      const DynamaticOptions &options) {
+dynamatic::writeAndPerformShellScriptForTesting(
+    const std::filesystem::path &sourceFile,
+    llvm::function_ref<void(llvm::raw_ostream &)> generateShell) {
   // Create an 'execute.sh' that can additionally be used as a nice reproducer
   // for e.g. 'cvise'.
   std::filesystem::path parentPath = sourceFile.parent_path();
   std::string executeFile = (parentPath / EXECUTE_SCRIPT).string();
-  llvm::cantFail(llvm::writeToOutput(
-      executeFile, [&](llvm::raw_ostream &os) -> llvm::Error {
+  llvm::cantFail(llvm::writeToOutput(executeFile,
+                                     [&](llvm::raw_ostream &os) -> llvm::Error {
+                                       generateShell(os);
+                                       return llvm::Error::success();
+                                     }));
+  return executeInWorkingDirectory(parentPath,
+                                   llvm::Twine(SHELL) + " " + EXECUTE_SCRIPT);
+}
+
+dynamatic::AbstractWorker::VerificationResult
+dynamatic::performDifferentialTesting(const std::filesystem::path &sourceFile,
+                                      llvm::StringRef dynamaticPath,
+                                      const DynamaticOptions &options) {
+  return writeAndPerformShellScriptForTesting(
+      sourceFile, [&](llvm::raw_ostream &os) {
         outputDynamaticInvocation(
             os, sourceFile, dynamaticPath,
             llvm::formatv(R"(
-compile --buffer-algorithm {2}{1}
+compile --buffer-algorithm {2}{3}{1}
 write-hdl
 simulate --timeout {0}
 )",
@@ -36,12 +49,10 @@ simulate --timeout {0}
                               return "fpl22";
                             }
                             llvm_unreachable("all enum cases handled");
-                          }())
+                          }(),
+                          options.sharing ? " --sharing" : "")
                 .str());
-        return llvm::Error::success();
-      }));
-  return executeInWorkingDirectory(parentPath,
-                                   llvm::Twine(SHELL) + " " + EXECUTE_SCRIPT);
+      });
 }
 
 dynamatic::AbstractWorker::VerificationResult
@@ -49,11 +60,8 @@ dynamatic::performNonFunctionalTesting(
     const std::filesystem::path &sourceFile, llvm::StringRef dynamaticPath,
     llvm::StringRef oracleExecutable,
     llvm::ArrayRef<llvm::StringRef> arguments) {
-  std::filesystem::path parentPath = sourceFile.parent_path();
-
-  std::string executeFile = (parentPath / EXECUTE_SCRIPT).string();
-  llvm::cantFail(llvm::writeToOutput(
-      executeFile, [&](llvm::raw_ostream &os) -> llvm::Error {
+  return writeAndPerformShellScriptForTesting(
+      sourceFile, [&](llvm::raw_ostream &os) {
         os << "set -e\n";
         outputDynamaticInvocation(os, sourceFile, dynamaticPath, R"(
 compile
@@ -63,10 +71,7 @@ compile
           os << " " << iter;
 
         os << '\n';
-        return llvm::Error::success();
-      }));
-  return executeInWorkingDirectory(parentPath,
-                                   llvm::Twine(SHELL) + " " + EXECUTE_SCRIPT);
+      });
 }
 
 void dynamatic::outputDynamaticInvocation(

@@ -17,10 +17,16 @@ struct DynamaticOptions {
 
   std::optional<size_t> timeout = std::nullopt;
   bool instrumentII = false;
+  bool sharing = false;
   BufferAlgorithm bufferAlgorithm = OnMerges;
 
   DynamaticOptions &enableII(bool enable = true) {
     this->instrumentII = enable;
+    return *this;
+  }
+
+  DynamaticOptions &enableSharing(bool enable = true) {
+    this->sharing = enable;
     return *this;
   }
 
@@ -34,6 +40,10 @@ struct DynamaticOptions {
     return *this;
   }
 };
+
+AbstractWorker::VerificationResult writeAndPerformShellScriptForTesting(
+    const std::filesystem::path &sourceFile,
+    llvm::function_ref<void(llvm::raw_ostream &)> generateShell);
 
 /// Performs differential testing of a C file called 'sourceFile'.
 /// The C file needs to adhere to the usual integration test workflow used by

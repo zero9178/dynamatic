@@ -5,7 +5,9 @@
 #include "hls-fuzzer/BasicCGenerator.h"
 #include "hls-fuzzer/TargetRegistry.h"
 #include "hls-fuzzer/statistics/ASTStatistic.h"
+#include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
 #include "hls-fuzzer/statistics/IIStatistic.h"
+#include "hls-fuzzer/statistics/SharingStatistic.h"
 
 #include <mutex>
 
@@ -31,6 +33,11 @@ public:
       stats.emplace_back(ASTStatistic::CATEGORY.str(), astStatistic);
     if (isStatisticEnabled(IIStatistic::CATEGORY))
       stats.emplace_back(IIStatistic::CATEGORY.str(), iiStatistic);
+    if (isStatisticEnabled(SharingStatistic::CATEGORY))
+      stats.emplace_back(SharingStatistic::CATEGORY.str(), sharingStatistic);
+    if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
+      stats.emplace_back(CFGComplexityStatistic::CATEGORY.str(),
+                         cfgComplexityStatistic);
     return stats;
   }
 
@@ -38,6 +45,8 @@ private:
   mutable std::mutex statisticMutex;
   ASTStatistic astStatistic;
   mutable IIStatistic iiStatistic;
+  mutable SharingStatistic sharingStatistic;
+  mutable CFGComplexityStatistic cfgComplexityStatistic;
 };
 
 } // namespace
@@ -62,15 +71,28 @@ void RandomCWorker::generate(llvm::raw_ostream &os,
 AbstractWorker::VerificationResult
 RandomCWorker::verify(const std::filesystem::path &sourceFile) const {
   bool instrumentII = isStatisticEnabled(IIStatistic::CATEGORY);
+  // Compile with the same flow as the 'resource-sharing' target (FPGA'20 buffer
+  // placement plus credit-based sharing) so that the II, Sharing, and CFG
+  // statistics gathered here are directly comparable between the two targets.
   VerificationResult result = performDifferentialTesting(
       sourceFile, options.dynamaticExecutablePath,
-      DynamaticOptions().withTimeout(20000).enableII(instrumentII));
+      DynamaticOptions()
+          .withTimeout(20000)
+          .enableII(instrumentII)
+          .withBufferAlgorithm(DynamaticOptions::FPGA20)
+          .enableSharing());
 
-  // The simulation artifacts only exist if the flow ran to completion (i.e. no
-  // bug was found and the simulation produced a report).
-  if (result == Success && instrumentII) {
+  // The compilation and simulation artifacts only exist if the flow ran to
+  // completion (i.e. no bug was found and the simulation produced a report).
+  if (result == Success) {
+    std::filesystem::path outputDir = sourceFile.parent_path() / "out";
     std::lock_guard<std::mutex> guard{statisticMutex};
-    iiStatistic.update(sourceFile.parent_path() / "out");
+    if (instrumentII)
+      iiStatistic.update(outputDir);
+    if (isStatisticEnabled(SharingStatistic::CATEGORY))
+      sharingStatistic.update(outputDir);
+    if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
+      cfgComplexityStatistic.update(outputDir);
   }
 
   return result;

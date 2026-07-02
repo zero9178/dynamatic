@@ -1,0 +1,115 @@
+#include "ResourceSharingTarget.h"
+
+#include "ResourceSharingTypeSystem.h"
+#include "TargetUtils.h"
+#include "hls-fuzzer/BasicCGenerator.h"
+#include "hls-fuzzer/TargetRegistry.h"
+#include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
+#include "hls-fuzzer/statistics/IIStatistic.h"
+#include "hls-fuzzer/statistics/SharingStatistic.h"
+
+#include "llvm/Support/FormatVariadic.h"
+
+#include <mutex>
+
+REGISTER_TARGET("resource-sharing", dynamatic::ResourceSharingTarget);
+
+using namespace dynamatic;
+
+namespace {
+class ResourceSharingWorker : public AbstractWorker {
+public:
+  using AbstractWorker::AbstractWorker;
+
+  void generate(llvm::raw_ostream &os, llvm::StringRef functionName) override;
+
+  VerificationResult
+  verify(const std::filesystem::path &sourceFile) const override;
+
+  std::vector<Statistic> getStatistics() const override {
+    std::lock_guard<std::mutex> guard{statisticMutex};
+    std::vector<Statistic> stats;
+    if (isStatisticEnabled(IIStatistic::CATEGORY))
+      stats.emplace_back(IIStatistic::CATEGORY.str(), iiStatistic);
+    if (isStatisticEnabled(SharingStatistic::CATEGORY))
+      stats.emplace_back(SharingStatistic::CATEGORY.str(), sharingStatistic);
+    if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
+      stats.emplace_back(CFGComplexityStatistic::CATEGORY.str(),
+                         cfgComplexityStatistic);
+    return stats;
+  }
+
+private:
+  mutable std::mutex statisticMutex;
+  mutable IIStatistic iiStatistic;
+  mutable SharingStatistic sharingStatistic;
+  mutable CFGComplexityStatistic cfgComplexityStatistic;
+};
+
+} // namespace
+
+std::unique_ptr<AbstractWorker>
+ResourceSharingTarget::createWorker(const Options &options,
+                                    Randomly randomly) const {
+  return std::make_unique<ResourceSharingWorker>(options, std::move(randomly));
+}
+
+void ResourceSharingWorker::generate(llvm::raw_ostream &os,
+                                     llvm::StringRef functionName) {
+  gen::ResourceSharingTypeSystem resourceSharingTypeSystem(random);
+  gen::BasicCGenerator generator(random, resourceSharingTypeSystem);
+  generator.generate(os, functionName);
+}
+
+AbstractWorker::VerificationResult
+ResourceSharingWorker::verify(const std::filesystem::path &sourceFile) const {
+  VerificationResult result = writeAndPerformShellScriptForTesting(
+      sourceFile, [&](llvm::raw_ostream &os) {
+        // Baseline invocation. The II instrumentation is always enabled so that
+        // the per-loop initiation intervals of both designs can be compared.
+        outputDynamaticInvocation(os, sourceFile,
+                                  options.dynamaticExecutablePath,
+                                  llvm::formatv(R"(
+set-output-dir out-baseline
+compile --buffer-algorithm fpga20 --instrument-ii
+write-hdl
+simulate --timeout {0}
+set-output-dir out-resource-sharing
+compile --sharing --buffer-algorithm fpga20 --instrument-ii
+write-hdl
+simulate --timeout {0}
+)",
+                                                1'000'000)
+                                      .str());
+
+        // Resource sharing must not change any loop's initiation interval, so
+        // the per-loop II values reported by both simulations must match
+        // exactly. A mismatch is reported as a bug by exiting with a non-zero
+        // exit code.
+        os << R"sh(
+extract_ii() {
+  grep -oP 'II_INSTRUMENT: II=\K[0-9.]+' "$1/sim/report.txt" | sort
+}
+if [ "$(extract_ii out-baseline)" != "$(extract_ii out-resource-sharing)" ]; then
+  echo "II mismatch between baseline and resource sharing"
+  exit 1
+fi
+)sh";
+      });
+
+  // The simulation artifacts only exist if the flow ran to completion (i.e. no
+  // bug was found and the simulation produced a report).
+  if (result == Success) {
+    std::filesystem::path sharingOutputDir =
+        sourceFile.parent_path() / "out-resource-sharing";
+    std::lock_guard<std::mutex> guard{statisticMutex};
+    if (isStatisticEnabled(IIStatistic::CATEGORY))
+      iiStatistic.update(sharingOutputDir);
+    if (isStatisticEnabled(SharingStatistic::CATEGORY))
+      sharingStatistic.update(sharingOutputDir);
+    if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
+      cfgComplexityStatistic.update(sharingOutputDir);
+  }
+
+  return result;
+}

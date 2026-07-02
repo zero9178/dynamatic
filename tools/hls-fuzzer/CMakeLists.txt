@@ -28,18 +28,22 @@ add_llvm_executable(hls-fuzzer
         OptionsParser.cpp
         TargetRegistry.cpp
         statistics/ASTStatistic.cpp
+        statistics/CFGComplexityStatistic.cpp
         statistics/IIStatistic.cpp
+        statistics/SharingStatistic.cpp
         targets/BitwidthOptimizationsTarget.cpp
         targets/BitwidthTypeSystem.cpp
         targets/DynamaticTypeSystem.cpp
         targets/LSQNoDepTypeSystem.cpp
         targets/LSQOptimizationsTarget.cpp
+        targets/ResourceSharingTarget.cpp
+        targets/ResourceSharingTypeSystem.cpp
         targets/RandomCTarget.cpp
         targets/TerminationTypeSystem.cpp
         targets/TargetUtils.cpp
 )
 llvm_update_compile_flags(hls-fuzzer)
-target_link_libraries(hls-fuzzer PRIVATE MLIRSupport DynamaticHLSFuzzer)
+target_link_libraries(hls-fuzzer PRIVATE MLIRSupport MLIRParser DynamaticHandshake DynamaticHLSFuzzer LLVMCore LLVMAnalysis LLVMIRReader)
 target_include_directories(hls-fuzzer PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # Also keep dynamatic up-to-date such that we are always testing the up-to-date verison.
 add_dependencies(hls-fuzzer DynamaticHLSFuzzerOptsTableGen dynamatic)
