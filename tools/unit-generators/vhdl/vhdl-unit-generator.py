@@ -137,5 +137,8 @@ if __name__ == "__main__":
     generators.add("handshake", "ram")
     generators.add("handshake", "sharing_wrapper")
     generators.add("handshake", "ii_monitor")
+    generators.add("handshake", "stall_tap")
+    generators.add("handshake", "stall_zero")
+    generators.add("handshake", "stall_reporter")
 
     main(generators)

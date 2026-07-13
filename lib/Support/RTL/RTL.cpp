@@ -410,7 +410,11 @@ LogicalResult RTLMatch::registerBitwidthParameter(hw::HWModuleExternOp &modOp,
              handshakeOp == "handshake.extf" ||
              handshakeOp == "handshake.maximumf" ||
              handshakeOp == "handshake.minimumf" ||
-             handshakeOp == "handshake.join" || handshakeOp == "ii_monitor") {
+             handshakeOp == "handshake.join" || handshakeOp == "ii_monitor" ||
+             // Stall instrumentation modules carry all their parameters as
+             // explicit attributes set during lowering.
+             handshakeOp == "stall_tap" || handshakeOp == "stall_tap_ctrl" ||
+             handshakeOp == "stall_zero" || handshakeOp == "stall_reporter") {
     // Skip
   } else if (handshakeOp == "handshake.ram") {
     // NOTE: this port order is currently hardcoded in HandshakeToHW.cpp
@@ -493,7 +497,11 @@ RTLMatch::registerExtraSignalParameters(hw::HWModuleExternOp &modOp,
       handshakeOp == "handshake.load" ||
       handshakeOp == "handshake.store" ||
       handshakeOp == "handshake.spec_commit" ||
-      handshakeOp == "handshake.speculating_branch"
+      handshakeOp == "handshake.speculating_branch" ||
+      // Stall taps observe a channel (input 0) whose extra signals must be
+      // declared so the instantiation stays well-formed.
+      handshakeOp == "stall_tap" ||
+      handshakeOp == "stall_tap_ctrl"
       // clang-format on
 
   ) {
@@ -526,7 +534,11 @@ RTLMatch::registerExtraSignalParameters(hw::HWModuleExternOp &modOp,
       handshakeOp == "mem_to_bram" ||
       handshakeOp == "handshake.lsq" ||
       handshakeOp == "handshake.sharing_wrapper" ||
-      handshakeOp == "handshake.ram"
+      handshakeOp == "handshake.ram" ||
+      // These stall instrumentation modules only carry plain (integer/control)
+      // signals, none of which have extra signals.
+      handshakeOp == "stall_zero" ||
+      handshakeOp == "stall_reporter"
       // clang-format on
   ) {
     // Skip

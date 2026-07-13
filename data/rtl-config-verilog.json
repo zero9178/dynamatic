@@ -1008,5 +1008,39 @@
     ],
     "generic": "$DYNAMATIC/data/verilog/handshake/ii_monitor.v",
     "hdl": "verilog"
+  },
+  {
+    "name": "stall_tap",
+    "parameters": [
+      { "name": "DATA_TYPE", "type": "unsigned", "lb": 1 },
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generic": "$DYNAMATIC/data/verilog/handshake/stall_tap.v",
+    "hdl": "verilog"
+  },
+  {
+    "name": "stall_tap_ctrl",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generic": "$DYNAMATIC/data/verilog/handshake/stall_tap_ctrl.v",
+    "hdl": "verilog"
+  },
+  {
+    "name": "stall_zero",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generic": "$DYNAMATIC/data/verilog/handshake/stall_zero.v",
+    "hdl": "verilog"
+  },
+  {
+    "name": "stall_reporter",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 },
+      { "name": "TOTAL", "type": "unsigned" }
+    ],
+    "generic": "$DYNAMATIC/data/verilog/handshake/stall_reporter.v",
+    "hdl": "verilog"
   }
 ]

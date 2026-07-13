@@ -309,6 +309,8 @@ public:
   static constexpr llvm::StringLiteral CALCULATE_PATH_DELAYS =
       "calculate-path-delays";
   static constexpr llvm::StringLiteral INSTRUMENT_II = "instrument-ii";
+  static constexpr llvm::StringLiteral INSTRUMENT_STALLS =
+      "instrument-stalls";
 
   Compile(FrontendState &state)
       : Command("compile",
@@ -356,6 +358,11 @@ public:
              "Instrument the generated netlist so that the average initiation "
              "interval (II) of each innermost loop is reported during "
              "simulation"});
+    addFlag({INSTRUMENT_STALLS,
+             "Instrument the generated netlist with a simulation-only monitor "
+             "that reports, on every clock cycle, how many channels are "
+             "stalled (ready but with no valid input data yet) and how many "
+             "are backpressured (valid data held back by the consumer)."});
   }
 
   CommandResult execute(CommandArguments &args) override;
@@ -803,6 +810,8 @@ CommandResult Compile::execute(CommandArguments &args) {
   std::string calculatePathDelays =
       args.flags.contains(CALCULATE_PATH_DELAYS) ? "1" : "0";
   std::string instrumentII = args.flags.contains(INSTRUMENT_II) ? "1" : "0";
+  std::string instrumentStalls =
+      args.flags.contains(INSTRUMENT_STALLS) ? "1" : "0";
 
   return execCmd(script, state.dynamaticPath, state.getKernelDir(),
                  state.getOutputDir(), state.getKernelName(), buffers,
@@ -810,7 +819,7 @@ CommandResult Compile::execute(CommandArguments &args) {
                  state.fpUnitsGenerator, rigidification, kInduction, disableLSQ,
                  fastTokenDelivery, milpSolver, straightToQueue, speculation,
                  enableShortCircuit, enableDuplication, calculatePathDelays,
-                 instrumentII);
+                 instrumentII, instrumentStalls);
 }
 
 CommandResult WriteHDL::execute(CommandArguments &args) {

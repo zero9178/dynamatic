@@ -80,7 +80,14 @@ def HandshakeToHW
       "instrumentII", "instrument-ii", "bool", "false",
       "Instrument the generated netlist with a simulation-only monitor per "
       "innermost loop that measures and reports its average initiation "
-      "interval (II) during simulation.">];
+      "interval (II) during simulation.">,
+    Option<
+      "instrumentStalls", "instrument-stalls", "bool", "false",
+      "Instrument the generated netlist with a simulation-only monitor that "
+      "taps every channel and reports, on every clock cycle, how many channels "
+      "are stalled ('ready' asserted while 'valid' is not: downstream ready but "
+      "upstream data not yet arrived) and how many are backpressured ('valid' "
+      "asserted while 'ready' is not: upstream data held back by downstream).">];
 }
 
 //===----------------------------------------------------------------------===//

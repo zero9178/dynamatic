@@ -592,5 +592,39 @@
     ],
     "generator": "python $DYNAMATIC/tools/unit-generators/vhdl/vhdl-unit-generator.py -n $MODULE_NAME -o $OUTPUT_DIR/$MODULE_NAME.vhd -t ii_monitor -p loop_depth=$LOOP_DEPTH loop_max_depth=$LOOP_MAX_DEPTH entry_extra_signals=$ENTRY_EXTRA_SIGNALS backedge_extra_signals=$BACKEDGE_EXTRA_SIGNALS exit_extra_signals=$EXIT_EXTRA_SIGNALS",
     "hdl": "vhdl"
+  },
+  {
+    "name": "stall_tap",
+    "parameters": [
+      { "name": "DATA_TYPE", "type": "unsigned", "lb": 1 },
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generator": "python $DYNAMATIC/tools/unit-generators/vhdl/vhdl-unit-generator.py -n $MODULE_NAME -o $OUTPUT_DIR/$MODULE_NAME.vhd -t stall_tap -p bitwidth=$DATA_TYPE count_width=$COUNT_WIDTH extra_signals=$EXTRA_SIGNALS",
+    "hdl": "vhdl"
+  },
+  {
+    "name": "stall_tap_ctrl",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generator": "python $DYNAMATIC/tools/unit-generators/vhdl/vhdl-unit-generator.py -n $MODULE_NAME -o $OUTPUT_DIR/$MODULE_NAME.vhd -t stall_tap -p bitwidth=0 count_width=$COUNT_WIDTH extra_signals=$EXTRA_SIGNALS",
+    "hdl": "vhdl"
+  },
+  {
+    "name": "stall_zero",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 }
+    ],
+    "generator": "python $DYNAMATIC/tools/unit-generators/vhdl/vhdl-unit-generator.py -n $MODULE_NAME -o $OUTPUT_DIR/$MODULE_NAME.vhd -t stall_zero -p count_width=$COUNT_WIDTH",
+    "hdl": "vhdl"
+  },
+  {
+    "name": "stall_reporter",
+    "parameters": [
+      { "name": "COUNT_WIDTH", "type": "unsigned", "lb": 1 },
+      { "name": "TOTAL", "type": "unsigned" }
+    ],
+    "generator": "python $DYNAMATIC/tools/unit-generators/vhdl/vhdl-unit-generator.py -n $MODULE_NAME -o $OUTPUT_DIR/$MODULE_NAME.vhd -t stall_reporter -p count_width=$COUNT_WIDTH total=$TOTAL",
+    "hdl": "vhdl"
   }
 ]

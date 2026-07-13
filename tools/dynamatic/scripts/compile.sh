@@ -26,6 +26,7 @@ ENABLE_SHORT_CIRCUIT=${16}
 ENABLE_DUPLICATION=${17:-0}
 CALCULATE_PATH_DELAYS=${18}
 INSTRUMENT_II=${19}
+INSTRUMENT_STALLS=${20:-0}
 
 LLVM=$DYNAMATIC_DIR/llvm-project
 DYNAMATIC_BINS=$DYNAMATIC_DIR/bin
@@ -416,9 +417,19 @@ exit_on_fail "Failed to generate handshake_export" "Generated handshake_export"
 export_dot "$F_HANDSHAKE_EXPORT" "$KERNEL_NAME"
 export_cfg "$F_CF_TRANSFORMED" "${KERNEL_NAME}_CFG"
 
-LOWER_TO_HW_PASS="--lower-handshake-to-hw"
+# Pass options are separated by spaces and must reach the pass as a single
+# argument, hence the quoting at the use sites below.
+LOWER_TO_HW_OPTS=()
 if [[ $INSTRUMENT_II -ne 0 ]]; then
-  LOWER_TO_HW_PASS="--lower-handshake-to-hw=instrument-ii=true"
+  LOWER_TO_HW_OPTS+=("instrument-ii=true")
+fi
+if [[ $INSTRUMENT_STALLS -ne 0 ]]; then
+  LOWER_TO_HW_OPTS+=("instrument-stalls=true")
+fi
+
+LOWER_TO_HW_PASS="--lower-handshake-to-hw"
+if [[ ${#LOWER_TO_HW_OPTS[@]} -ne 0 ]]; then
+  LOWER_TO_HW_PASS="--lower-handshake-to-hw=${LOWER_TO_HW_OPTS[*]}"
 fi
 
 if [[ $USE_RIGIDIFICATION -ne 0 ]]; then
@@ -427,12 +438,12 @@ if [[ $USE_RIGIDIFICATION -ne 0 ]]; then
   exit_on_fail "Failed to rigidify" "Rigidification completed"
 
   # handshake level -> hw level
-  "$DYNAMATIC_OPT_BIN" "$F_HANDSHAKE_RIGIDIFIED" $LOWER_TO_HW_PASS \
+  "$DYNAMATIC_OPT_BIN" "$F_HANDSHAKE_RIGIDIFIED" "$LOWER_TO_HW_PASS" \
     > "$F_HW"
   exit_on_fail "Failed to lower to HW" "Lowered to HW"
 else
   # handshake level -> hw level
-  "$DYNAMATIC_OPT_BIN" "$F_HANDSHAKE_EXPORT" $LOWER_TO_HW_PASS \
+  "$DYNAMATIC_OPT_BIN" "$F_HANDSHAKE_EXPORT" "$LOWER_TO_HW_PASS" \
     > "$F_HW"
   exit_on_fail "Failed to lower to HW" "Lowered to HW"
 fi

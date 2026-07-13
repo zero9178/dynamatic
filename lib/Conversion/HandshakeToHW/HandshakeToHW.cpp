@@ -2571,6 +2571,218 @@ static void insertIIMonitors(hw::HWModuleOp hwModOp,
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Stall instrumentation (--lower-handshake-to-hw=instrument-stalls)
+//===----------------------------------------------------------------------===//
+//
+// Two mirror conditions are measured per channel and cycle:
+//   * "stalled":       'ready' asserted while 'valid' is not. The consumer is
+//                      ready but the producer has not provided a token yet
+//                      (data starvation).
+//   * "backpressured": 'valid' asserted while 'ready' is not. The producer has
+//                      a token but the consumer will not accept it yet.
+// Together they measure how much of the circuit is idle waiting for input data
+// versus blocked waiting for a downstream consumer, as opposed to doing useful
+// work.
+//
+// The instrumentation taps every channel of the lowered circuit with a
+// combinational, read-only 'stall_tap' that adds this channel's stall and
+// backpressure bits to two running counts threaded through all taps (both
+// seeded by a single 'stall_zero'). The final counts feed a single
+// 'stall_reporter' that prints, on every clock cycle, one line of the form:
+//
+//   STALL_INSTRUMENT: cycle=<c> stalled=<n>/<total> backpressured=<m>/<total>
+//
+// All modules only read the channels they observe (their 'ready' ports are
+// inputs), so the instrumentation never drives the circuit and is purely
+// simulation-only.
+
+/// Width of the accumulator threaded through the stall taps. 32 bits is far
+/// more than enough for the number of channels in any realistic circuit.
+static constexpr unsigned kStallCountWidth = 32;
+
+/// Builds a deterministic suffix encoding a channel type's extra signals so
+/// that taps observing channels carrying different extra signals (e.g. under
+/// speculation) get distinct external modules.
+static std::string stallExtraSignalSuffix(Type channelType) {
+  std::string suffix;
+  auto iface = cast<handshake::ExtraSignalsTypeInterface>(channelType);
+  for (const handshake::ExtraSignal &extra : iface.getExtraSignals())
+    suffix += ("_" + extra.name + Twine(extra.getBitWidth())).str();
+  return suffix;
+}
+
+/// Returns (creating it if necessary) the external HW module for a 'stall_tap'
+/// observing a channel of type 'insType'. The tap has a data port only when the
+/// channel carries data (control channels use the 'stall_tap_ctrl' variant, so
+/// that both HDL backends can declare a matching port list).
+static hw::HWModuleExternOp getOrCreateStallTapExtern(mlir::ModuleOp topModOp,
+                                                      OpBuilder &builder,
+                                                      Type insType,
+                                                      Type countType) {
+  bool isControl = isa<handshake::ControlType>(insType);
+  unsigned dataWidth = handshake::getHandshakeTypeBitWidth(insType);
+  StringRef rtlName = isControl ? "stall_tap_ctrl" : "stall_tap";
+
+  std::string name = (Twine(rtlName) + "_" + Twine(dataWidth) +
+                      stallExtraSignalSuffix(insType))
+                         .str();
+  if (auto extOp = topModOp.lookupSymbol<hw::HWModuleExternOp>(name))
+    return extOp;
+
+  MLIRContext *ctx = builder.getContext();
+  ModuleBuilder modBuilder(ctx);
+  // Observed channel (read-only) followed by the two incoming running counts
+  // (stalled and backpressured channels).
+  modBuilder.addInput("ins", insType);
+  modBuilder.addInput("accInStall", countType);
+  modBuilder.addInput("accInBp", countType);
+  modBuilder.addOutput("accOutStall", countType);
+  modBuilder.addOutput("accOutBp", countType);
+
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToEnd(topModOp.getBody());
+  auto extOp = builder.create<hw::HWModuleExternOp>(builder.getUnknownLoc(),
+                                                    builder.getStringAttr(name),
+                                                    modBuilder.getPortInfo());
+
+  Type ui32 = IntegerType::get(ctx, 32, IntegerType::Unsigned);
+  extOp->setAttr(RTL_NAME_ATTR_NAME, builder.getStringAttr(rtlName));
+  extOp->setAttr(
+      RTL_PARAMETERS_ATTR_NAME,
+      builder.getDictionaryAttr(
+          {builder.getNamedAttr("DATA_TYPE",
+                                IntegerAttr::get(ui32, dataWidth)),
+           builder.getNamedAttr("COUNT_WIDTH",
+                                IntegerAttr::get(ui32, kStallCountWidth))}));
+  return extOp;
+}
+
+/// Returns (creating it if necessary) the external HW module producing a zero
+/// value of type 'countType' to seed the tap accumulator chain.
+static hw::HWModuleExternOp getOrCreateStallZeroExtern(mlir::ModuleOp topModOp,
+                                                       OpBuilder &builder,
+                                                       Type countType) {
+  std::string name = ("stall_zero_" + Twine(kStallCountWidth)).str();
+  if (auto extOp = topModOp.lookupSymbol<hw::HWModuleExternOp>(name))
+    return extOp;
+
+  MLIRContext *ctx = builder.getContext();
+  ModuleBuilder modBuilder(ctx);
+  modBuilder.addOutput("accOut", countType);
+
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToEnd(topModOp.getBody());
+  auto extOp = builder.create<hw::HWModuleExternOp>(builder.getUnknownLoc(),
+                                                    builder.getStringAttr(name),
+                                                    modBuilder.getPortInfo());
+
+  Type ui32 = IntegerType::get(ctx, 32, IntegerType::Unsigned);
+  extOp->setAttr(RTL_NAME_ATTR_NAME, builder.getStringAttr("stall_zero"));
+  extOp->setAttr(RTL_PARAMETERS_ATTR_NAME,
+                 builder.getDictionaryAttr({builder.getNamedAttr(
+                     "COUNT_WIDTH", IntegerAttr::get(ui32, kStallCountWidth))}));
+  return extOp;
+}
+
+/// Returns (creating it if necessary) the external HW module for a
+/// 'stall_reporter' printing 'numChannels' as the total on every cycle.
+static hw::HWModuleExternOp
+getOrCreateStallReporterExtern(mlir::ModuleOp topModOp, OpBuilder &builder,
+                               Type countType, unsigned numChannels) {
+  std::string name = ("stall_reporter_" + Twine(kStallCountWidth) + "_" +
+                      Twine(numChannels))
+                         .str();
+  if (auto extOp = topModOp.lookupSymbol<hw::HWModuleExternOp>(name))
+    return extOp;
+
+  MLIRContext *ctx = builder.getContext();
+  ModuleBuilder modBuilder(ctx);
+  modBuilder.addInput("countStall", countType);
+  modBuilder.addInput("countBp", countType);
+  modBuilder.addClkAndRst();
+
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToEnd(topModOp.getBody());
+  auto extOp = builder.create<hw::HWModuleExternOp>(builder.getUnknownLoc(),
+                                                    builder.getStringAttr(name),
+                                                    modBuilder.getPortInfo());
+
+  Type ui32 = IntegerType::get(ctx, 32, IntegerType::Unsigned);
+  extOp->setAttr(RTL_NAME_ATTR_NAME, builder.getStringAttr("stall_reporter"));
+  extOp->setAttr(
+      RTL_PARAMETERS_ATTR_NAME,
+      builder.getDictionaryAttr(
+          {builder.getNamedAttr("COUNT_WIDTH",
+                                IntegerAttr::get(ui32, kStallCountWidth)),
+           builder.getNamedAttr("TOTAL",
+                                IntegerAttr::get(ui32, numChannels))}));
+  return extOp;
+}
+
+/// Instruments every channel of the lowered circuit module 'hwModOp' with a
+/// stall monitor as described at the top of this section.
+static void insertStallMonitors(hw::HWModuleOp hwModOp, OpBuilder &builder) {
+  // Collect every channel of the circuit: the primary input channels (module
+  // block arguments) and every channel produced by an instance (which covers
+  // all internal channels and the circuit outputs).
+  SmallVector<Value> channels;
+  auto isChannel = [](Type type) {
+    return isa<handshake::ChannelType, handshake::ControlType>(type);
+  };
+  for (BlockArgument arg : hwModOp.getBodyBlock()->getArguments())
+    if (isChannel(arg.getType()))
+      channels.push_back(arg);
+  for (auto instOp : hwModOp.getOps<hw::InstanceOp>())
+    for (Value res : instOp.getResults())
+      if (isChannel(res.getType()))
+        channels.push_back(res);
+
+  if (channels.empty())
+    return;
+
+  auto topModOp = hwModOp->getParentOfType<mlir::ModuleOp>();
+  auto [clkVal, rstVal] = getClkAndRst(hwModOp);
+  Type countType = builder.getIntegerType(kStallCountWidth);
+
+  // Insert the monitor network right before the module's terminator.
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPoint(hwModOp.getBodyBlock()->getTerminator());
+
+  // Seed both accumulator chains with a single zero (a constant-0 wire can
+  // drive both chains' first tap).
+  hw::HWModuleExternOp zeroExt =
+      getOrCreateStallZeroExtern(topModOp, builder, countType);
+  SmallVector<Value> noOperands;
+  Value zero = builder
+                   .create<hw::InstanceOp>(hwModOp.getLoc(), zeroExt,
+                                           builder.getStringAttr("stall_zero"),
+                                           noOperands)
+                   .getResult(0);
+  Value accStall = zero, accBp = zero;
+
+  // Thread the running stall and backpressure counts through one tap per
+  // channel.
+  for (auto [idx, channel] : llvm::enumerate(channels)) {
+    hw::HWModuleExternOp tapExt = getOrCreateStallTapExtern(
+        topModOp, builder, channel.getType(), countType);
+    SmallVector<Value> tapOperands{channel, accStall, accBp};
+    auto tapOp = builder.create<hw::InstanceOp>(
+        hwModOp.getLoc(), tapExt,
+        builder.getStringAttr("stall_tap_" + Twine(idx)), tapOperands);
+    accStall = tapOp.getResult(0);
+    accBp = tapOp.getResult(1);
+  }
+
+  // Report the final counts once per cycle.
+  hw::HWModuleExternOp reporterExt = getOrCreateStallReporterExtern(
+      topModOp, builder, countType, channels.size());
+  SmallVector<Value> reporterOperands{accStall, accBp, clkVal, rstVal};
+  builder.create<hw::InstanceOp>(hwModOp.getLoc(), reporterExt,
+                                 builder.getStringAttr("stall_reporter"),
+                                 reporterOperands);
+}
+
 namespace {
 
 /// Conversion pass driver. The conversion only works on modules containing
@@ -2716,6 +2928,13 @@ public:
     if (instrumentII)
       for (auto &[circuitOp, _] : lowerState.modState)
         insertIIMonitors(circuitOp, iiMonitorSpecs, builder);
+
+    // Instrument the lowered circuit module(s) with the stall monitor network
+    // before wrapping them, so that the monitors observe the plain circuit
+    // channels.
+    if (instrumentStalls)
+      for (auto &[circuitOp, _] : lowerState.modState)
+        insertStallMonitors(circuitOp, builder);
 
     // Create memory wrappers around all hardware modules
     for (auto &[circuitOp, _] : lowerState.modState)
