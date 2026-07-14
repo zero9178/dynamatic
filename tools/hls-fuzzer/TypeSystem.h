@@ -750,6 +750,23 @@ public:
   virtual TransferFnArray<ast::StructuredForStatement>
   getStructuredForStatementTransferFns() = 0;
 
+  using ScalarTypeKey = ast::PrimitiveType::Type;
+
+  /// Returns the probability table for a given scalar type to be selected
+  /// whenever the generator has to come up with a fresh type (e.g. for a new
+  /// scalar parameter, a constant or a cast target).
+  ///
+  /// Unlike 'discardScalarType', which removes a type from consideration
+  /// entirely, this merely biases the choice and can therefore never starve the
+  /// generator, as long as all weights are non-zero. Note that a weight of zero
+  /// does remove the type from consideration, making it equivalent to
+  /// 'discardScalarType' returning true.
+  ///
+  /// The method may return different probabilities for different contexts but
+  /// should be a pure function otherwise.
+  virtual ProbabilityTable<ScalarTypeKey>
+  getScalarTypeProbabilityTableOpaque(const OpaqueContext &context) = 0;
+
   using ExpressionKey =
       std::variant<ast::Constant::Tag, ast::CastExpression::Tag,
                    ast::Variable::Tag, ast::ArrayReadExpression::Tag,
@@ -1142,6 +1159,11 @@ public:
     };
   }
 
+  static ProbabilityTable<ScalarTypeKey>
+  getScalarTypeProbabilityTable(const TypingContext &) {
+    return {};
+  }
+
   static ProbabilityTable<ExpressionKey>
   getExpressionProbabilityTable(const TypingContext &) {
     return {};
@@ -1238,6 +1260,11 @@ public:
 
   bool discardStructuredForStatementOpaque(const OpaqueContext &context) final {
     return self().discardStructuredForStatement(context.cast<TypingContext>());
+  }
+
+  ProbabilityTable<ScalarTypeKey>
+  getScalarTypeProbabilityTableOpaque(const OpaqueContext &context) final {
+    return self().getScalarTypeProbabilityTable(context.cast<TypingContext>());
   }
 
   ProbabilityTable<ExpressionKey>

@@ -285,8 +285,11 @@ ast::Constant gen::BasicCGenerator::getConstantForType(
 
 std::optional<std::pair<ast::Constant, gen::OpaqueContext>>
 gen::BasicCGenerator::generateConstant(OpaqueContext &&context) const {
-  auto candidates = ast::PrimitiveType::ALL_PRIMITIVES;
-  random.shuffle(candidates);
+  llvm::SmallVector<ast::PrimitiveType::Type> candidates = random.shuffle(
+      ast::PrimitiveType::ALL_PRIMITIVES,
+      typeSystem.getScalarTypeProbabilityTableOpaque(context),
+      /*keyF=*/llvm::identity<ast::PrimitiveType::Type>{},
+      /*mapF=*/llvm::identity<ast::PrimitiveType::Type>{});
 
   for (ast::PrimitiveType::Type iter : candidates)
     if (std::optional constant =
@@ -454,8 +457,13 @@ std::optional<std::pair<ast::ScalarType, gen::OpaqueContext>>
 gen::BasicCGenerator::generateScalarType(
     OpaqueContext &&context,
     llvm::function_ref<bool(const ast::ScalarType &)> toExclude) const {
-  auto candidates = ast::PrimitiveType::ALL_PRIMITIVES;
-  random.shuffle(candidates);
+  llvm::SmallVector<ast::ScalarType> candidates = random.shuffle(
+      ast::PrimitiveType::ALL_PRIMITIVES,
+      typeSystem.getScalarTypeProbabilityTableOpaque(context),
+      /*keyF=*/llvm::identity<ast::PrimitiveType::Type>{},
+      /*mapF=*/
+      [](ast::PrimitiveType::Type type) -> ast::ScalarType { return type; });
+
   for (const ast::ScalarType &iter : candidates) {
     // Skip some types based on the caller excluding them.
     if (toExclude && toExclude(iter))

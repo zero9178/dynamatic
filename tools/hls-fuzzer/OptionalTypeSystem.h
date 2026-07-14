@@ -264,6 +264,14 @@ public:
         subTypeSystem.getStructuredForStatementTransferFns());
   }
 
+  ProbabilityTable<AbstractTypeSystem::ScalarTypeKey>
+  getScalarTypeProbabilityTable(const Context &context) {
+    if (!context)
+      return Base::getScalarTypeProbabilityTable(context);
+
+    return subTypeSystem.getScalarTypeProbabilityTable(*context);
+  }
+
   ProbabilityTable<AbstractTypeSystem::ExpressionKey>
   getExpressionProbabilityTable(const Context &context) {
     if (!context)

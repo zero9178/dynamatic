@@ -304,6 +304,15 @@ public:
         });
   }
 
+  ProbabilityTable<AbstractTypeSystem::ScalarTypeKey>
+  getScalarTypeProbabilityTable(const Context &context) {
+    return combineExpressionProbabilityTable(
+        [](auto &&typeSystem, auto &&context) {
+          return typeSystem.getScalarTypeProbabilityTable(context);
+        },
+        context);
+  }
+
   ProbabilityTable<AbstractTypeSystem::ExpressionKey>
   getExpressionProbabilityTable(const Context &context) {
     return combineExpressionProbabilityTable(
