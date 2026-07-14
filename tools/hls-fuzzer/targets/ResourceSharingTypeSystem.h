@@ -1,11 +1,10 @@
 #ifndef DYNAMATIC_HLS_FUZZER_TARGET_RESOURCESHARINGTYPESYSTEM
 #define DYNAMATIC_HLS_FUZZER_TARGET_RESOURCESHARINGTYPESYSTEM
 
-#include "BitwidthTypeSystem.h"
 #include "DynamaticTypeSystem.h"
+#include "TerminationTypeSystem.h"
 #include "hls-fuzzer/ConjunctionTypeSystem.h"
 #include "hls-fuzzer/LimitTypeSystem.h"
-#include "hls-fuzzer/OptionalTypeSystem.h"
 #include "hls-fuzzer/SequenceLoopGeneratorTypeSystem.h"
 #include "hls-fuzzer/TypeSystem.h"
 
@@ -18,18 +17,12 @@ namespace dynamatic::gen {
 class ResourceSharingTypeSystem final
     : public ConjunctionTypeSystemBase<
           ResourceSharingTypeSystem, DynamaticTypeSystem, LimitTypeSystem,
-          OptionalTypeSystem<BitwidthTypeSystem>,
-          SequenceLoopGeneratorTypeSystem> {
+          TerminationTypeSystem, SequenceLoopGeneratorTypeSystem> {
 public:
   explicit ResourceSharingTypeSystem(Randomly &random)
       : ConjunctionTypeSystemBase(DynamaticTypeSystem(), LimitTypeSystem(),
-                                  // Upper bound on what bitwidth can be
-                                  // generated in unrestricted contexts.
-                                  BitwidthTypeSystem(64, random),
+                                  TerminationTypeSystem(random),
                                   SequenceLoopGeneratorTypeSystem()) {}
-
-  TransferFnArray<ast::StructuredForStatement>
-  getStructuredForStatementTransferFns() override;
 };
 } // namespace dynamatic::gen
 #endif

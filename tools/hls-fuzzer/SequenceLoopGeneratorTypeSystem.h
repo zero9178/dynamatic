@@ -113,6 +113,7 @@ public:
   TransferFnArray<ast::StructuredForStatement>
   getStructuredForStatementTransferFns() override {
     return {
+        /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
         /*start=*/TransferFn<ast::StructuredForStatement>(
             SequenceLoopGeneratorContext{Kind::ForceZero}),
         /*end=*/

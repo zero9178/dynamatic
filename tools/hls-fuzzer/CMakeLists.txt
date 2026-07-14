@@ -37,7 +37,6 @@ add_llvm_executable(hls-fuzzer
         targets/LSQNoDepTypeSystem.cpp
         targets/LSQOptimizationsTarget.cpp
         targets/ResourceSharingTarget.cpp
-        targets/ResourceSharingTypeSystem.cpp
         targets/RandomCTarget.cpp
         targets/TerminationTypeSystem.cpp
         targets/TargetUtils.cpp
