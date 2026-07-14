@@ -11,12 +11,13 @@
 # loop/cycle/fan-in structure, achievable sharing, and initiation intervals.
 #
 # Usage:
-#   compare-generators.sh [DURATION] [OUTPUT_DIR] [THREADS]
+#   compare-generators.sh [DURATION] [THREADS] [OUTPUT_DIR]
 #
 #   DURATION    how long to run each target, as a 'timeout(1)' spec
 #               (e.g. '300', '5m', '1h'). Default: 5m.
-#   OUTPUT_DIR  scratch + results directory. Default: ./compare-generators-out.
 #   THREADS     worker threads per target. Default: number of CPUs.
+#   OUTPUT_DIR  scratch + results directory.
+#               Default: ./compare-generators-out-<timestamp>.
 #
 # The hls-fuzzer binary is taken from the same build directory as this checkout
 # (build/bin/hls-fuzzer); override it with the HLS_FUZZER environment variable.
@@ -24,8 +25,8 @@
 set -euo pipefail
 
 DURATION="${1:-5m}"
-OUTPUT_DIR="${2:-$(pwd)/compare-generators-out}"
-THREADS="${3:-$(nproc)}"
+THREADS="${2:-$(nproc)}"
+OUTPUT_DIR="${3:-$(pwd)/compare-generators-out-$(date +%Y%m%d-%H%M%S)}"
 
 # Locate the fuzzer binary. It must live next to the 'dynamatic' executable, as
 # it derives the dynamatic path from its own location.

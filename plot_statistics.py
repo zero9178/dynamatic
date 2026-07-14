@@ -11,6 +11,8 @@ directly comparable). Metrics covered:
   * II by loop nesting depth (median II per depth-from-innermost, per run)
   * loop iteration count    (per measured loop activation window)
   * Sharing                 (operations shared per program)
+  * channels stalled        (cycles of an average program)
+  * channels backpressured  (cycles of an average program)
   * loops                   (natural loops per program)
   * max loop nesting depth  (per program)
   * back edges               (per program)
@@ -46,7 +48,8 @@ GRID = "#e6e5e2"
 SURFACE = "#fcfcfb"
 
 FINAL_MARKER = re.compile(r"=====\s*Final statistics\s*=====")
-CAT_HEADER = re.compile(r"^(II|Sharing|CFG Complexity|AST Statistics) \(gathered")
+CAT_HEADER = re.compile(
+    r"^(II|Sharing|Stalls|CFG Complexity|AST Statistics) \(gathered")
 II_LINE = re.compile(r"^\s*II=([0-9]+(?:\.[0-9]+)?):\s*(\d+)\s*occurrence")
 BY_DEPTH_HEADER = re.compile(r"^\s*by depth from innermost:\s*$")
 DEPTH_SUBHEADER = re.compile(
@@ -54,6 +57,11 @@ DEPTH_SUBHEADER = re.compile(
 ITER_HEADER = re.compile(r"^\s*iteration count \(gathered over \d+ loops\):\s*$")
 ITER_LINE = re.compile(r"^\s*iterations=(\d+):\s*(\d+)\s*occurrence")
 SHARING_LINE = re.compile(r"^\s*(\d+) operation\(s\) shared:\s*(\d+)\s*program")
+STALL_HEADER = re.compile(
+    r"^Stalls \(gathered over (\d+) programs, (\d+) cycles\):")
+STALL_SUBHEADER = re.compile(r"^\s*(stalled|backpressured) channels:\s*$")
+STALL_LINE = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?)%:\s*([0-9]+(?:\.[0-9]+)?)%\s*of cycles")
 CFG_SUBHEADER = re.compile(r"^  ([a-z].*):\s*$")
 CFG_BIN = re.compile(r"^    (\d+):\s*(\d+)\s*program")
 
@@ -65,6 +73,14 @@ CFG_METRICS = [
     "max fan-in (in-degree)",
     "max phi arity",
 ]
+
+# The two sub-metrics of the Stalls category, keyed as they are stored.
+STALL_METRICS = ["Stalls stalled", "Stalls backpressured"]
+
+# Width, in percentage points, of one stall histogram bar. StallStatistic
+# reports an exact percentage per cycle, so the raw histogram has as many
+# distinct keys as the design has channels; binning makes it plottable.
+STALL_BIN_WIDTH = 10
 
 
 def last_dump_lines(path):
@@ -86,30 +102,43 @@ def last_dump_lines(path):
 
 
 def parse_dump(path):
-    """Parse one run's dump into (metrics, ii_by_depth).
+    """Parse one run's dump into (metrics, ii_by_depth, stall_totals).
 
     'metrics' maps metric_name -> Counter(value -> count) for the flat metrics
     (including the overall "II" histogram and the "Iterations" histogram).
     'ii_by_depth' maps depth-from-innermost (0 == innermost) -> Counter(II bin
     -> count), the nested breakdown IIStatistic prints under "by depth from
     innermost:". Integer-valued metrics keep their integer keys; II values are
-    bucketed into width-1 bins centered on integers (1.12 -> 1).
+    bucketed into width-1 bins centered on integers (1.12 -> 1). The stall
+    metrics keep their exact float percentage keys and are binned at draw time;
+    their values are the share of an average program's cycles (already weighted
+    per program by StallStatistic, and so summing to 100), not cycle counts.
+    'stall_totals' carries the run's program and cycle counts, which the shares
+    no longer encode.
     """
     metrics = {name: Counter()
-               for name in ["II", "Sharing", "Iterations", *CFG_METRICS]}
+               for name in ["II", "Sharing", "Iterations",
+                            *STALL_METRICS, *CFG_METRICS]}
     ii_by_depth = {}
+    stall_totals = {"programs": 0, "cycles": 0}
 
-    section = None  # "II" | "Sharing" | "CFG" | "AST" | None
+    section = None  # "II" | "Sharing" | "Stalls" | "CFG" | "AST" | None
     cfg_metric = None
+    stall_metric = None
     ii_mode = "total"  # "total" | "bydepth" | "iters" (only while section == "II")
     cur_depth = None
     for line in last_dump_lines(path):
         header = CAT_HEADER.match(line)
         if header:
             kind = header.group(1)
-            section = {"II": "II", "Sharing": "Sharing",
+            totals = STALL_HEADER.match(line)
+            if totals:
+                stall_totals = {"programs": int(totals.group(1)),
+                                "cycles": int(totals.group(2))}
+            section = {"II": "II", "Sharing": "Sharing", "Stalls": "Stalls",
                        "CFG Complexity": "CFG"}.get(kind)
             cfg_metric = None
+            stall_metric = None
             ii_mode, cur_depth = "total", None
             continue
 
@@ -141,6 +170,14 @@ def parse_dump(path):
             m = SHARING_LINE.match(line)
             if m:
                 metrics["Sharing"][int(m.group(1))] += int(m.group(2))
+        elif section == "Stalls":
+            sub = STALL_SUBHEADER.match(line)
+            if sub:
+                stall_metric = f"Stalls {sub.group(1)}"
+                continue
+            m = STALL_LINE.match(line)
+            if m and stall_metric is not None:
+                metrics[stall_metric][float(m.group(1))] += float(m.group(2))
         elif section == "CFG":
             sub = CFG_SUBHEADER.match(line)
             if sub and sub.group(1) in CFG_METRICS:
@@ -150,7 +187,24 @@ def parse_dump(path):
             if b and cfg_metric is not None:
                 metrics[cfg_metric][int(b.group(1))] += int(b.group(2))
 
-    return metrics, ii_by_depth
+    return metrics, ii_by_depth, stall_totals
+
+
+def bin_percentages(counter, width=STALL_BIN_WIDTH):
+    """Bin exact percentage keys into fixed-width bins keyed by their low edge.
+
+    Every bin of the 0-100 range is materialized, including empty ones, so that
+    a gap in the distribution is drawn as a gap rather than silently closed up.
+    The 100% samples join the topmost bin, which therefore spans [90, 100]. A
+    run with no stall data at all stays empty, so that a dump predating the
+    Stalls category draws as "no data" rather than as ten empty bins.
+    """
+    if not counter:
+        return Counter()
+    binned = Counter({edge: 0 for edge in range(0, 100, width)})
+    for percentage, count in counter.items():
+        binned[min(int(percentage // width) * width, 100 - width)] += count
+    return binned
 
 
 def clip(counter, cutoff):
@@ -175,8 +229,13 @@ def median(counter):
     return None
 
 
-def draw_metric(ax, title, xlabel, data, cutoff=None, ylabel=False):
-    """Grouped, self-normalized bars for one metric across both runs."""
+def draw_metric(ax, title, xlabel, data, cutoff=None, ylabel=False,
+                show_median=True):
+    """Grouped, self-normalized bars for one metric across both runs.
+
+    'show_median' drops the median annotation, for metrics whose median would
+    not be worth reading (see the stall panels).
+    """
     series = {run: clip(counts, cutoff) for run, counts in data.items()}
     keys = sorted(set().union(*(c.keys() for c in series.values())))
     if not keys:
@@ -205,13 +264,14 @@ def draw_metric(ax, title, xlabel, data, cutoff=None, ylabel=False):
     ax.set_xlabel(xlabel, color=INK_MUTED, fontsize=9)
 
     # Direct median annotation (ink text, not a series color).
-    meds = []
-    for run in ("random-c", "resource-sharing"):
-        m = median(data[run])
-        meds.append(f"{'rc' if run == 'random-c' else 'rs'} med "
-                    f"{m if m is not None else '–'}")
-    ax.text(0.98, 0.94, "   ".join(meds), transform=ax.transAxes,
-            ha="right", va="top", fontsize=8, color=INK_MUTED)
+    if show_median:
+        meds = []
+        for run in ("random-c", "resource-sharing"):
+            m = median(data[run])
+            meds.append(f"{'rc' if run == 'random-c' else 'rs'} med "
+                        f"{m if m is not None else '–'}")
+        ax.text(0.98, 0.94, "   ".join(meds), transform=ax.transAxes,
+                ha="right", va="top", fontsize=8, color=INK_MUTED)
 
     if ylabel:
         ax.set_ylabel("share of run (%)", color=INK_MUTED, fontsize=9)
@@ -286,8 +346,9 @@ def main():
         "random-c": parse_dump(args.random_c_log),
         "resource-sharing": parse_dump(args.resource_sharing_log),
     }
-    runs = {run: metrics for run, (metrics, _) in parsed.items()}
-    ii_by_depth = {run: by_depth for run, (_, by_depth) in parsed.items()}
+    runs = {run: metrics for run, (metrics, _, _) in parsed.items()}
+    ii_by_depth = {run: by_depth for run, (_, by_depth, _) in parsed.items()}
+    stall_totals = {run: totals for run, (_, _, totals) in parsed.items()}
 
     # A metric's sample total (loops for II, programs otherwise) is the same
     # across all its bins; grab it for the caption.
@@ -299,14 +360,20 @@ def main():
 
     # (metric key, title, x-axis label, overflow cutoff). "II_INNERMOST" is a
     # sentinel handled specially below: it reads from ii_by_depth (depth 0)
-    # rather than from 'runs'.
-    ncols = 4
+    # rather than from 'runs'. The first row groups the metrics measured while
+    # the design runs (the two stall panels adjacent, so they read as a pair);
+    # the rest cover sharing and static CFG structure.
+    ncols = 5
     panels = [
         ("II", "Initiation interval (all loops)", "II (per loop)", args.ii_max),
         ("II_INNERMOST", "Initiation interval (innermost loops)",
          "II (innermost loop)", args.ii_max),
         ("Iterations", "Loop iteration count", "iterations / measured loop",
          args.iterations_max),
+        ("Stalls stalled", "Channels stalled",
+         f"% of channels stalled / cycle ({STALL_BIN_WIDTH}-pt bins)", None),
+        ("Stalls backpressured", "Channels backpressured",
+         f"% of channels backpressured / cycle ({STALL_BIN_WIDTH}-pt bins)", None),
         ("Sharing", "Operations shared", "number of shared ops / program", args.sharing_max),
         ("loops", "Loops", "number of natural loops / program", None),
         ("max loop nesting depth", "Loop nesting depth", "deepest nest / program", None),
@@ -315,19 +382,27 @@ def main():
         ("max phi arity", "Max phi arity", "widest phi / program", None),
     ]
 
-    fig, axes = plt.subplots(3, ncols, figsize=(17, 12), facecolor=SURFACE)
-    fig.subplots_adjust(hspace=0.5, wspace=0.28, top=0.91, bottom=0.05,
-                        left=0.045, right=0.99)
+    fig, axes = plt.subplots(3, ncols, figsize=(21, 12), facecolor=SURFACE)
+    fig.subplots_adjust(hspace=0.5, wspace=0.3, top=0.91, bottom=0.05,
+                        left=0.04, right=0.99)
     axes = axes.ravel()
     for ax in axes:
         ax.set_facecolor(SURFACE)
 
     for i, (ax, (key, title, xlabel, cutoff)) in enumerate(zip(axes, panels)):
+        kwargs = {}
         if key == "II_INNERMOST":
             data = {run: ii_by_depth[run].get(0, Counter()) for run in runs}
+        elif key in STALL_METRICS:
+            # Bars are binned to stay readable. No median: these mix every
+            # program's cycles together, so the median can land at a stall
+            # level no program actually spends time at.
+            data = {run: bin_percentages(runs[run][key]) for run in runs}
+            kwargs = {"show_median": False}
         else:
             data = {run: runs[run][key] for run in runs}
-        draw_metric(ax, title, xlabel, data, cutoff, ylabel=(i % ncols == 0))
+        draw_metric(ax, title, xlabel, data, cutoff, ylabel=(i % ncols == 0),
+                    **kwargs)
 
     # Slot 10 (0-indexed 9): II by loop nesting depth - a line chart, not a
     # normalized histogram, since the story here is the trend across depth.
@@ -339,11 +414,18 @@ def main():
     note.text(0.0, 0.95,
               "Each bar = share of that run's own samples\n"
               "in the bin, so the runs compare despite\n"
-              "different totals.\n\n"
+              "different totals. The stall bars are the\n"
+              "cycles of an average program: every\n"
+              "program weighs the same there, however\n"
+              "long it ran.\n\n"
               f"random-c:\n    {n_rc} programs, "
-              f"{total('random-c', 'II')} loops\n"
+              f"{total('random-c', 'II')} loops,\n"
+              f"    {stall_totals['random-c']['cycles']} cycles over "
+              f"{stall_totals['random-c']['programs']} sims\n"
               f"resource-sharing:\n    {n_rs} programs, "
-              f"{total('resource-sharing', 'II')} loops\n\n"
+              f"{total('resource-sharing', 'II')} loops,\n"
+              f"    {stall_totals['resource-sharing']['cycles']} cycles over "
+              f"{stall_totals['resource-sharing']['programs']} sims\n\n"
               "Both compiled with FPGA'20 buffering +\n"
               "credit-based sharing; they differ only in\n"
               "how the C programs were generated.",

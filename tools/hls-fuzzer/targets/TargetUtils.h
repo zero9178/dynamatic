@@ -17,11 +17,17 @@ struct DynamaticOptions {
 
   std::optional<size_t> timeout = std::nullopt;
   bool instrumentII = false;
+  bool instrumentStalls = false;
   bool sharing = false;
   BufferAlgorithm bufferAlgorithm = OnMerges;
 
   DynamaticOptions &enableII(bool enable = true) {
     this->instrumentII = enable;
+    return *this;
+  }
+
+  DynamaticOptions &enableStalls(bool enable = true) {
+    this->instrumentStalls = enable;
     return *this;
   }
 

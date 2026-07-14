@@ -55,6 +55,14 @@ private:
 /// Registers a target in the global singleton registry with the given 'name'.
 /// 'name' should be a string literal of the target name as it'll be used on
 /// the command line. 'clazz' should be a subclass of 'AbstractTarget'.
+///
+/// The registration type is deliberately confined to an unnamed namespace. A
+/// type at namespace scope otherwise has external linkage, so two translation
+/// units registering a target would each define the same type, whose inline
+/// constructor and address-taken constructor lambda then mangle identically.
+/// The linker keeps a single definition of those, so every such target would
+/// end up constructed by whichever one it happens to retain, while the target
+/// names -- inlined at each call site -- all still appear in the registry.
 #define REGISTER_TARGET(name, clazz)                                           \
   namespace {                                                                  \
   struct DYNAMATIC_TARGET_CONCAT(RegisterTarget, __LINE__) {                   \

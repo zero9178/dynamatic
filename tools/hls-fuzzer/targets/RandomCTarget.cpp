@@ -8,6 +8,7 @@
 #include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
 #include "hls-fuzzer/statistics/IIStatistic.h"
 #include "hls-fuzzer/statistics/SharingStatistic.h"
+#include "hls-fuzzer/statistics/StallStatistic.h"
 
 #include <mutex>
 
@@ -33,6 +34,8 @@ public:
       stats.emplace_back(ASTStatistic::CATEGORY.str(), astStatistic);
     if (isStatisticEnabled(IIStatistic::CATEGORY))
       stats.emplace_back(IIStatistic::CATEGORY.str(), iiStatistic);
+    if (isStatisticEnabled(StallStatistic::CATEGORY))
+      stats.emplace_back(StallStatistic::CATEGORY.str(), stallStatistic);
     if (isStatisticEnabled(SharingStatistic::CATEGORY))
       stats.emplace_back(SharingStatistic::CATEGORY.str(), sharingStatistic);
     if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
@@ -45,6 +48,7 @@ private:
   mutable std::mutex statisticMutex;
   ASTStatistic astStatistic;
   mutable IIStatistic iiStatistic;
+  mutable StallStatistic stallStatistic;
   mutable SharingStatistic sharingStatistic;
   mutable CFGComplexityStatistic cfgComplexityStatistic;
 };
@@ -71,6 +75,7 @@ void RandomCWorker::generate(llvm::raw_ostream &os,
 AbstractWorker::VerificationResult
 RandomCWorker::verify(const std::filesystem::path &sourceFile) const {
   bool instrumentII = isStatisticEnabled(IIStatistic::CATEGORY);
+  bool instrumentStalls = isStatisticEnabled(StallStatistic::CATEGORY);
   // Compile with the same flow as the 'resource-sharing' target (FPGA'20 buffer
   // placement plus credit-based sharing) so that the II, Sharing, and CFG
   // statistics gathered here are directly comparable between the two targets.
@@ -79,6 +84,7 @@ RandomCWorker::verify(const std::filesystem::path &sourceFile) const {
       DynamaticOptions()
           .withTimeout(20000)
           .enableII(instrumentII)
+          .enableStalls(instrumentStalls)
           .withBufferAlgorithm(DynamaticOptions::FPGA20)
           .enableSharing());
 
@@ -89,6 +95,8 @@ RandomCWorker::verify(const std::filesystem::path &sourceFile) const {
     std::lock_guard<std::mutex> guard{statisticMutex};
     if (instrumentII)
       iiStatistic.update(outputDir);
+    if (instrumentStalls)
+      stallStatistic.update(outputDir);
     if (isStatisticEnabled(SharingStatistic::CATEGORY))
       sharingStatistic.update(outputDir);
     if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))

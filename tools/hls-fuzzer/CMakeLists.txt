@@ -31,6 +31,7 @@ add_llvm_executable(hls-fuzzer
         statistics/CFGComplexityStatistic.cpp
         statistics/IIStatistic.cpp
         statistics/SharingStatistic.cpp
+        statistics/StallStatistic.cpp
         targets/BitwidthOptimizationsTarget.cpp
         targets/BitwidthTypeSystem.cpp
         targets/DynamaticTypeSystem.cpp

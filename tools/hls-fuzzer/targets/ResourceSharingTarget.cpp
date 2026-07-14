@@ -7,6 +7,7 @@
 #include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
 #include "hls-fuzzer/statistics/IIStatistic.h"
 #include "hls-fuzzer/statistics/SharingStatistic.h"
+#include "hls-fuzzer/statistics/StallStatistic.h"
 
 #include "llvm/Support/FormatVariadic.h"
 
@@ -31,6 +32,8 @@ public:
     std::vector<Statistic> stats;
     if (isStatisticEnabled(IIStatistic::CATEGORY))
       stats.emplace_back(IIStatistic::CATEGORY.str(), iiStatistic);
+    if (isStatisticEnabled(StallStatistic::CATEGORY))
+      stats.emplace_back(StallStatistic::CATEGORY.str(), stallStatistic);
     if (isStatisticEnabled(SharingStatistic::CATEGORY))
       stats.emplace_back(SharingStatistic::CATEGORY.str(), sharingStatistic);
     if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
@@ -42,6 +45,7 @@ public:
 private:
   mutable std::mutex statisticMutex;
   mutable IIStatistic iiStatistic;
+  mutable StallStatistic stallStatistic;
   mutable SharingStatistic sharingStatistic;
   mutable CFGComplexityStatistic cfgComplexityStatistic;
 };
@@ -63,6 +67,12 @@ void ResourceSharingWorker::generate(llvm::raw_ostream &os,
 
 AbstractWorker::VerificationResult
 ResourceSharingWorker::verify(const std::filesystem::path &sourceFile) const {
+  // Only the shared design's report is read by the stall statistic below, so
+  // the baseline is left uninstrumented to keep its report small.
+  llvm::StringRef stallFlag = isStatisticEnabled(StallStatistic::CATEGORY)
+                                  ? " --instrument-stalls"
+                                  : "";
+
   VerificationResult result = writeAndPerformShellScriptForTesting(
       sourceFile, [&](llvm::raw_ostream &os) {
         // Baseline invocation. The II instrumentation is always enabled so that
@@ -75,11 +85,11 @@ compile --buffer-algorithm fpga20 --instrument-ii
 write-hdl
 simulate --timeout {0}
 set-output-dir out-resource-sharing
-compile --sharing --buffer-algorithm fpga20 --instrument-ii
+compile --sharing --buffer-algorithm fpga20 --instrument-ii{1}
 write-hdl
 simulate --timeout {0}
 )",
-                                                1'000'000)
+                                                1'000'000, stallFlag)
                                       .str());
 
         // Resource sharing must not change any loop's initiation interval, so
@@ -105,6 +115,8 @@ fi
     std::lock_guard<std::mutex> guard{statisticMutex};
     if (isStatisticEnabled(IIStatistic::CATEGORY))
       iiStatistic.update(sharingOutputDir);
+    if (isStatisticEnabled(StallStatistic::CATEGORY))
+      stallStatistic.update(sharingOutputDir);
     if (isStatisticEnabled(SharingStatistic::CATEGORY))
       sharingStatistic.update(sharingOutputDir);
     if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))

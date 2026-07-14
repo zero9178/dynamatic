@@ -7,6 +7,14 @@
 constexpr std::string_view EXECUTE_SCRIPT = "execute.sh";
 constexpr std::string_view SHELL = "bash";
 
+/// Clock period, in nanoseconds, requested for every dynamatic invocation. The
+/// frontend's 4ns default leaves the FPGA'20 buffer placement MILP infeasible
+/// for a fair share of generated programs, which fails the flow with 'Failed to
+/// place smart buffers' before it ever reaches simulation. Relaxing the period
+/// keeps those programs in the corpus instead of losing them to an
+/// unsatisfiable timing constraint.
+constexpr unsigned TARGET_CLOCK_PERIOD_NS = 8;
+
 dynamatic::AbstractWorker::VerificationResult
 dynamatic::writeAndPerformShellScriptForTesting(
     const std::filesystem::path &sourceFile,
@@ -33,7 +41,7 @@ dynamatic::performDifferentialTesting(const std::filesystem::path &sourceFile,
         outputDynamaticInvocation(
             os, sourceFile, dynamaticPath,
             llvm::formatv(R"(
-compile --buffer-algorithm {2}{3}{1}
+compile --buffer-algorithm {2}{3}{1}{4}
 write-hdl
 simulate --timeout {0}
 )",
@@ -50,7 +58,9 @@ simulate --timeout {0}
                             }
                             llvm_unreachable("all enum cases handled");
                           }(),
-                          options.sharing ? " --sharing" : "")
+                          options.sharing ? " --sharing" : "",
+                          options.instrumentStalls ? " --instrument-stalls"
+                                                   : "")
                 .str());
       });
 }
@@ -112,8 +122,9 @@ trap 'rm "$file"' EXIT
   // Invoke dynamatic.
   os << dynamaticPath << " --exit-on-failure <<EOF 2>&1 | tee >(cat - >&5)\n";
   os << "set-dynamatic-path " << dynamaticSourceRoot.string() << '\n';
-  os << "set-src " << sourceFile.filename().string();
-  os << "\n" << script.trim() << "\nexit\nEOF\n";
+  os << "set-src " << sourceFile.filename().string() << '\n';
+  os << "set-clock-period " << TARGET_CLOCK_PERIOD_NS << '\n';
+  os << script.trim() << "\nexit\nEOF\n";
   os << R"()
 RET=$?
 # Ignore known issues.
