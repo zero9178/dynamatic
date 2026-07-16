@@ -2,6 +2,7 @@
 #define DYNAMATIC_HLS_FUZZER_STATISTICS_SHARINGSTATISTIC
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstddef>
@@ -28,6 +29,14 @@ public:
   void merge(const SharingStatistic &rhs);
 
   void print(llvm::raw_ostream &os) const;
+
+  /// Returns an object holding the number of sampled programs and the histogram
+  /// of how many operations each of them shared.
+  llvm::json::Value toJSON() const;
+
+  /// Replaces the samples with the ones described by 'value', which must have
+  /// been created by 'toJSON'.
+  bool fromJSON(const llvm::json::Value &value, llvm::json::Path path);
 
   constexpr static llvm::StringRef CATEGORY = "Sharing";
 

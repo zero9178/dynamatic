@@ -4,6 +4,7 @@
 #include "Histogram.h"
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstddef>
@@ -46,12 +47,37 @@ public:
   auto begin() const { return weights.begin(); }
   auto end() const { return weights.end(); }
 
+  /// Returns an object holding the number of folded-in programs and the raw
+  /// per-percentage weights.
+  ///
+  /// The weights are written as summed by 'addProgram' rather than as the
+  /// shares 'share' derives from them, as only the raw pair of weight and
+  /// program count can be merged into another histogram.
+  llvm::json::Value toJSON() const;
+
+  /// Replaces the weights with the ones described by 'value', which must have
+  /// been created by 'toJSON'.
+  bool fromJSON(const llvm::json::Value &value, llvm::json::Path path);
+
 private:
   /// Summed per-program weights, each program having contributed a total of
   /// one across all its percentages.
   std::map<double, double> weights;
   std::size_t numPrograms = 0;
 };
+
+/// Free-function forms of 'NormalizedHistogram::toJSON' and
+/// 'NormalizedHistogram::fromJSON', so that a histogram nested in another
+/// object can be (de)serialized by 'llvm::json', which reaches them through
+/// argument-dependent lookup rather than as members.
+inline llvm::json::Value toJSON(const NormalizedHistogram &histogram) {
+  return histogram.toJSON();
+}
+
+inline bool fromJSON(const llvm::json::Value &value,
+                     NormalizedHistogram &histogram, llvm::json::Path path) {
+  return histogram.fromJSON(value, path);
+}
 
 /// Statistic gathering how much of a circuit is stalled or backpressured over
 /// time, as measured by the stall instrumentation. Requires the flow to have
@@ -74,6 +100,14 @@ public:
   void merge(const StallStatistic &rhs);
 
   void print(llvm::raw_ostream &os) const;
+
+  /// Returns an object holding the stalled and backpressured distributions
+  /// along with the total number of cycles behind them.
+  llvm::json::Value toJSON() const;
+
+  /// Replaces the samples with the ones described by 'value', which must have
+  /// been created by 'toJSON'.
+  bool fromJSON(const llvm::json::Value &value, llvm::json::Path path);
 
   constexpr static llvm::StringRef CATEGORY = "Stalls";
 

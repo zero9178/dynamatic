@@ -1,5 +1,6 @@
 #include "StallStatistic.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/LineIterator.h"
@@ -115,4 +116,60 @@ void StallStatistic::print(llvm::raw_ostream &os) const {
   printNormalizedHistogram(os, "    ", stalledPercentages);
   os << "  backpressured channels:\n";
   printNormalizedHistogram(os, "    ", backpressuredPercentages);
+}
+
+llvm::json::Value NormalizedHistogram::toJSON() const {
+  llvm::json::Array entries;
+  for (const auto &[percentage, weight] : weights)
+    entries.push_back(llvm::json::Object{
+        {"percentage", percentage},
+        {"weight", weight},
+    });
+
+  return llvm::json::Object{
+      {"numPrograms", static_cast<uint64_t>(numPrograms)},
+      {"weights", std::move(entries)},
+  };
+}
+
+bool NormalizedHistogram::fromJSON(const llvm::json::Value &value,
+                                   llvm::json::Path path) {
+  llvm::json::ObjectMapper mapper(value, path);
+  if (!mapper || !mapper.map("numPrograms", numPrograms))
+    return false;
+
+  llvm::json::Path weightsPath = path.field("weights");
+  const llvm::json::Array *entries = value.getAsObject()->getArray("weights");
+  if (!entries) {
+    weightsPath.report("expected array");
+    return false;
+  }
+
+  weights.clear();
+  for (const auto &[index, entry] : llvm::enumerate(*entries)) {
+    double percentage, weight;
+    llvm::json::ObjectMapper entryMapper(entry, weightsPath.index(index));
+    if (!entryMapper || !entryMapper.map("percentage", percentage) ||
+        !entryMapper.map("weight", weight))
+      return false;
+
+    weights[percentage] += weight;
+  }
+  return true;
+}
+
+llvm::json::Value StallStatistic::toJSON() const {
+  return llvm::json::Object{
+      {"numCycles", static_cast<uint64_t>(numCycles)},
+      {"stalled", stalledPercentages},
+      {"backpressured", backpressuredPercentages},
+  };
+}
+
+bool StallStatistic::fromJSON(const llvm::json::Value &value,
+                              llvm::json::Path path) {
+  llvm::json::ObjectMapper mapper(value, path);
+  return mapper && mapper.map("numCycles", numCycles) &&
+         mapper.map("stalled", stalledPercentages) &&
+         mapper.map("backpressured", backpressuredPercentages);
 }

@@ -1,5 +1,7 @@
 #include "SharingStatistic.h"
 
+#include "Histogram.h"
+
 #include "dynamatic/Dialect/Handshake/HandshakeDialect.h"
 #include "dynamatic/Dialect/Handshake/HandshakeOps.h"
 
@@ -11,6 +13,8 @@
 
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
+
+#include <cstdint>
 
 using namespace mlir;
 using namespace dynamatic;
@@ -95,4 +99,28 @@ void SharingStatistic::print(llvm::raw_ostream &os) const {
 
   os << "  median operations shared per program: "
      << computeMedian(sharedCounts, numPrograms) << '\n';
+}
+
+llvm::json::Value SharingStatistic::toJSON() const {
+  return llvm::json::Object{
+      {"numPrograms", static_cast<uint64_t>(numPrograms)},
+      {"sharedCounts", countsToJSON(sharedCounts)},
+  };
+}
+
+bool SharingStatistic::fromJSON(const llvm::json::Value &value,
+                                llvm::json::Path path) {
+  llvm::json::ObjectMapper mapper(value, path);
+  if (!mapper || !mapper.map("numPrograms", numPrograms))
+    return false;
+
+  const llvm::json::Object *object = value.getAsObject();
+  const llvm::json::Value *sharedCountsValue = object->get("sharedCounts");
+  if (!sharedCountsValue) {
+    path.field("sharedCounts").report("missing value");
+    return false;
+  }
+
+  return countsFromJSON(*sharedCountsValue, sharedCounts,
+                        path.field("sharedCounts"));
 }

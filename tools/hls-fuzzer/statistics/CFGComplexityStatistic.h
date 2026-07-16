@@ -2,6 +2,7 @@
 #define DYNAMATIC_HLS_FUZZER_STATISTICS_CFGCOMPLEXITYSTATISTIC
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstddef>
@@ -55,6 +56,14 @@ public:
   void merge(const CFGComplexityStatistic &rhs);
 
   void print(llvm::raw_ostream &os) const;
+
+  /// Returns an object holding the number of sampled programs and one histogram
+  /// per metric of 'CFGMetrics'.
+  llvm::json::Value toJSON() const;
+
+  /// Replaces the samples with the ones described by 'value', which must have
+  /// been created by 'toJSON'.
+  bool fromJSON(const llvm::json::Value &value, llvm::json::Path path);
 
   constexpr static llvm::StringRef CATEGORY = "CFG Complexity";
 

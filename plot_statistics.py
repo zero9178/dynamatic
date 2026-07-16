@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compare the fuzzer statistics of two runs (random-c vs resource-sharing).
 
-Parses the statistics dumps emitted by 'hls-fuzzer --statistics' and draws, for
-every shared metric, the two runs side by side as a histogram. Two readings of
-the y axis are available, selected by '--mode' and, under '--show', by a live
-radio button:
+Reads the JSON reports written by 'hls-fuzzer --statistics --json-output' (as
+produced by experiments/compare-generators.sh) and draws, for every shared
+metric, the two runs side by side as a histogram. Two readings of the y axis are
+available, selected by '--mode' and, under '--show', by a live radio button:
 
   share   each run scaled to a percentage of its own samples, so runs of
           different sizes are directly comparable (the default)
@@ -35,19 +35,18 @@ design:
   * max fan-in (in-degree)  (per program)
   * max phi arity           (per program)
 
-The statistics file is an additive log: the tool appends a full dump on every
-heartbeat plus a final one tagged "===== Final statistics =====". Only that last
-dump is read (or, if the run was hard-killed before printing it, the last
-heartbeat dump).
+A report holds the run's whole progress rather than a snapshot: the fuzzer
+rewrites it as programs are verified, and each write is atomic, so the file
+always parses and always describes every program the run got through.
 
 Usage:
-  plot_statistics.py RANDOM_C_LOG RESOURCE_SHARING_LOG [-o out.png] [--ii-max N]
-                      [--iterations-max N] [--mode share|count]
+  plot_statistics.py RANDOM_C_JSON RESOURCE_SHARING_JSON [-o out.png]
+                      [--ii-max N] [--iterations-max N] [--mode share|count]
 """
 
 import argparse
+import json
 import math
-import re
 from collections import Counter
 
 import matplotlib.pyplot as plt
@@ -64,25 +63,16 @@ INK_MUTED = "#52514e"
 GRID = "#e6e5e2"
 SURFACE = "#fcfcfb"
 
-FINAL_MARKER = re.compile(r"=====\s*Final statistics\s*=====")
-CAT_HEADER = re.compile(
-    r"^(II|Sharing|Stalls|CFG Complexity|AST Statistics) \(gathered")
-II_LINE = re.compile(r"^\s*II=([0-9]+(?:\.[0-9]+)?):\s*(\d+)\s*occurrence")
-BY_DEPTH_HEADER = re.compile(r"^\s*by depth from innermost:\s*$")
-DEPTH_SUBHEADER = re.compile(
-    r"^\s*depth (\d+)(?: \(innermost\))? \(gathered over \d+ loops\):\s*$")
-ITER_HEADER = re.compile(r"^\s*iteration count \(gathered over \d+ loops\):\s*$")
-ITER_LINE = re.compile(r"^\s*iterations=(\d+):\s*(\d+)\s*occurrence")
-SHARING_LINE = re.compile(r"^\s*(\d+) operation\(s\) shared:\s*(\d+)\s*program")
-STALL_HEADER = re.compile(
-    r"^Stalls \(gathered over (\d+) programs, (\d+) cycles\):")
-STALL_SUBHEADER = re.compile(r"^\s*(stalled|backpressured) channels:\s*$")
-STALL_LINE = re.compile(
-    r"^\s*([0-9]+(?:\.[0-9]+)?)%:\s*([0-9]+(?:\.[0-9]+)?)%\s*of cycles")
-CFG_SUBHEADER = re.compile(r"^  ([a-z].*):\s*$")
-CFG_BIN = re.compile(r"^    (\d+):\s*(\d+)\s*program")
+# Statistic categories, named as the C++ side's 'CATEGORY' spells them: these
+# are the keys of a report's "statistics" object.
+II_CATEGORY = "II"
+SHARING_CATEGORY = "Sharing"
+STALLS_CATEGORY = "Stalls"
+CFG_CATEGORY = "CFG Complexity"
 
-# The CFG sub-metrics, in the order they should be laid out.
+# The CFG sub-metrics, in the order they should be laid out. These double as the
+# keys of the category's "metrics" object, which CFGComplexityStatistic writes
+# under the same labels it prints them under.
 CFG_METRICS = [
     "loops",
     "max loop nesting depth",
@@ -100,109 +90,93 @@ STALL_METRICS = ["Stalls stalled", "Stalls backpressured"]
 STALL_BIN_WIDTH = 10
 
 
-def last_dump_lines(path):
-    """Return the lines of the final (or last) statistics dump in 'path'."""
-    with open(path) as f:
-        lines = f.readlines()
-
-    # Prefer the block after the last "Final statistics" marker; otherwise the
-    # tail after the last heartbeat ("Current test rate:") line.
-    start = None
-    for i, line in enumerate(lines):
-        if FINAL_MARKER.search(line):
-            start = i + 1
-    if start is None:
-        for i, line in enumerate(lines):
-            if "Current test rate:" in line:
-                start = i + 1
-    return lines[start:] if start is not None else lines
+def histogram(entries):
+    """Counter(value -> count) from a serialized '[{value, count}]' histogram."""
+    counts = Counter()
+    for entry in entries:
+        counts[entry["value"]] += entry["count"]
+    return counts
 
 
-def parse_dump(path):
-    """Parse one run's dump into (metrics, ii_by_depth, stall_totals).
+def ii_histogram(entries):
+    """Counter(II bin -> count) from a serialized II histogram.
+
+    IIs are measured averages and so are fractional; they are bucketed into
+    width-1 bins centered on integers (1.12 -> 1) to be plottable.
+    """
+    counts = Counter()
+    for entry in entries:
+        counts[math.floor(entry["value"] + 0.5)] += entry["count"]
+    return counts
+
+
+def normalized_histogram(hist):
+    """Counter(percentage -> % of an average program's cycles) from a
+    serialized NormalizedHistogram.
+
+    The fuzzer stores a raw weight per percentage, summed over programs that
+    each contributed a total weight of one; dividing by the number of programs
+    turns that back into the share of an average program's cycles, so the values
+    add up to 100.
+    """
+    programs = hist.get("numPrograms", 0)
+    if not programs:
+        return Counter()
+    return Counter({weight["percentage"]: 100.0 * weight["weight"] / programs
+                    for weight in hist.get("weights", [])})
+
+
+def load_report(path):
+    """Load one run's JSON report into (metrics, ii_by_depth, stall_totals).
 
     'metrics' maps metric_name -> Counter(value -> count) for the flat metrics
     (including the overall "II" histogram and the "Iterations" histogram).
     'ii_by_depth' maps depth-from-innermost (0 == innermost) -> Counter(II bin
-    -> count), the nested breakdown IIStatistic prints under "by depth from
-    innermost:". Integer-valued metrics keep their integer keys; II values are
-    bucketed into width-1 bins centered on integers (1.12 -> 1). The stall
-    metrics keep their exact float percentage keys and are binned at draw time;
-    their values are the share of an average program's cycles (already weighted
-    per program by StallStatistic, and so summing to 100), not cycle counts.
-    'stall_totals' carries the run's program and cycle counts, which the shares
-    no longer encode.
+    -> count), the breakdown IIStatistic keeps per nesting depth. Integer-valued
+    metrics keep their integer keys. The stall metrics keep their exact float
+    percentage keys and are binned at draw time; their values are the share of
+    an average program's cycles (weighted per program by StallStatistic, and so
+    summing to 100), not cycle counts. 'stall_totals' carries the run's program
+    and cycle counts, which the shares no longer encode.
+
+    A category the run did not gather is simply absent from the report and left
+    empty here, which draws as "no data" rather than failing.
     """
+    with open(path) as f:
+        report = json.load(f)
+
+    statistics = report.get("statistics", {})
     metrics = {name: Counter()
                for name in ["II", "Sharing", "Iterations",
                             *STALL_METRICS, *CFG_METRICS]}
     ii_by_depth = {}
     stall_totals = {"programs": 0, "cycles": 0}
 
-    section = None  # "II" | "Sharing" | "Stalls" | "CFG" | "AST" | None
-    cfg_metric = None
-    stall_metric = None
-    ii_mode = "total"  # "total" | "bydepth" | "iters" (only while section == "II")
-    cur_depth = None
-    for line in last_dump_lines(path):
-        header = CAT_HEADER.match(line)
-        if header:
-            kind = header.group(1)
-            totals = STALL_HEADER.match(line)
-            if totals:
-                stall_totals = {"programs": int(totals.group(1)),
-                                "cycles": int(totals.group(2))}
-            section = {"II": "II", "Sharing": "Sharing", "Stalls": "Stalls",
-                       "CFG Complexity": "CFG"}.get(kind)
-            cfg_metric = None
-            stall_metric = None
-            ii_mode, cur_depth = "total", None
-            continue
+    ii = statistics.get(II_CATEGORY)
+    if ii:
+        metrics["II"] = ii_histogram(ii["ii"])
+        metrics["Iterations"] = histogram(ii["iterations"])
+        for entry in ii["iiByDepth"]:
+            ii_by_depth[entry["depth"]] = ii_histogram(entry["ii"])
 
-        if section == "II":
-            if BY_DEPTH_HEADER.match(line):
-                ii_mode, cur_depth = "bydepth", None
-                continue
-            if ITER_HEADER.match(line):
-                ii_mode, cur_depth = "iters", None
-                continue
-            d = DEPTH_SUBHEADER.match(line)
-            if d:
-                cur_depth = int(d.group(1))
-                continue
-            if ii_mode == "iters":
-                m = ITER_LINE.match(line)
-                if m:
-                    metrics["Iterations"][int(m.group(1))] += int(m.group(2))
-                continue
-            m = II_LINE.match(line)
-            if m:
-                ii = math.floor(float(m.group(1)) + 0.5)
-                count = int(m.group(2))
-                if ii_mode == "bydepth" and cur_depth is not None:
-                    ii_by_depth.setdefault(cur_depth, Counter())[ii] += count
-                elif ii_mode == "total":
-                    metrics["II"][ii] += count
-        elif section == "Sharing":
-            m = SHARING_LINE.match(line)
-            if m:
-                metrics["Sharing"][int(m.group(1))] += int(m.group(2))
-        elif section == "Stalls":
-            sub = STALL_SUBHEADER.match(line)
-            if sub:
-                stall_metric = f"Stalls {sub.group(1)}"
-                continue
-            m = STALL_LINE.match(line)
-            if m and stall_metric is not None:
-                metrics[stall_metric][float(m.group(1))] += float(m.group(2))
-        elif section == "CFG":
-            sub = CFG_SUBHEADER.match(line)
-            if sub and sub.group(1) in CFG_METRICS:
-                cfg_metric = sub.group(1)
-                continue
-            b = CFG_BIN.match(line)
-            if b and cfg_metric is not None:
-                metrics[cfg_metric][int(b.group(1))] += int(b.group(2))
+    sharing = statistics.get(SHARING_CATEGORY)
+    if sharing:
+        metrics["Sharing"] = histogram(sharing["sharedCounts"])
+
+    stalls = statistics.get(STALLS_CATEGORY)
+    if stalls:
+        metrics["Stalls stalled"] = normalized_histogram(stalls["stalled"])
+        metrics["Stalls backpressured"] = normalized_histogram(
+            stalls["backpressured"])
+        # Both distributions cover the same programs; the stalled one names the
+        # count, as the tool's own report does.
+        stall_totals = {"programs": stalls["stalled"].get("numPrograms", 0),
+                        "cycles": stalls["numCycles"]}
+
+    cfg = statistics.get(CFG_CATEGORY)
+    if cfg:
+        for name in CFG_METRICS:
+            metrics[name] = histogram(cfg["metrics"][name])
 
     return metrics, ii_by_depth, stall_totals
 
@@ -324,7 +298,7 @@ def draw_ii_by_depth(ax, data):
     """Median loop II per nesting depth (0 = innermost), one line per run.
 
     'data' maps run -> {depth: Counter(II bin -> count)}, as returned by
-    parse_dump. A run's line only spans the depths it actually measured.
+    load_report. A run's line only spans the depths it actually measured.
     """
     depths = sorted(set().union(*(d.keys() for d in data.values())))
     if not depths:
@@ -501,9 +475,10 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("random_c_log", help="statistics log/dump of the random-c run")
-    ap.add_argument("resource_sharing_log",
-                    help="statistics log/dump of the resource-sharing run")
+    ap.add_argument("random_c_report",
+                    help="JSON statistics report of the random-c run")
+    ap.add_argument("resource_sharing_report",
+                    help="JSON statistics report of the resource-sharing run")
     ap.add_argument("-o", "--output", default="statistics_comparison.png",
                     help="output image (default: statistics_comparison.png)")
     ap.add_argument("--ii-max", type=int, default=20,
@@ -521,8 +496,8 @@ def main():
     args = ap.parse_args()
 
     parsed = {
-        "random-c": parse_dump(args.random_c_log),
-        "resource-sharing": parse_dump(args.resource_sharing_log),
+        "random-c": load_report(args.random_c_report),
+        "resource-sharing": load_report(args.resource_sharing_report),
     }
     runs = {run: metrics for run, (metrics, _, _) in parsed.items()}
     ii_by_depth = {run: by_depth for run, (_, by_depth, _) in parsed.items()}

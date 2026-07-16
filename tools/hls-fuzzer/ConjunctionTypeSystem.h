@@ -331,6 +331,15 @@ public:
         context);
   }
 
+  ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
+  getExistingScalarParameterProbabilityTable(const Context &context) {
+    return combineExpressionProbabilityTable(
+        [](auto &&typeSystem, auto &&context) {
+          return typeSystem.getExistingScalarParameterProbabilityTable(context);
+        },
+        context);
+  }
+
 protected:
   /// Calls 'discardCallback' for every typesystem and corresponding context.
   /// Returns true if any of the typesystems discarded the AST node.

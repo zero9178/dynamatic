@@ -1,12 +1,16 @@
 #include <gtest/gtest.h>
 
 #include "hls-fuzzer/BasicCGenerator.h"
+#include "hls-fuzzer/ProbabilityTable.h"
 #include "hls-fuzzer/TypeSystem.h"
 #include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
+#include "hls-fuzzer/statistics/IIStatistic.h"
+#include "hls-fuzzer/statistics/StallStatistic.h"
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -26,6 +30,44 @@ CFGMetrics metricsOf(llvm::LLVMContext &context, llvm::StringRef ir) {
       llvm::parseIR(llvm::MemoryBufferRef(ir, "test.ll"), err, context);
   EXPECT_TRUE(module) << err.getMessage().str();
   return module ? computeCFGMetrics(*module) : CFGMetrics{};
+}
+
+/// Returns what 'statistic' prints, which covers every number it reports and so
+/// stands in for its full state.
+template <typename Statistic>
+std::string printed(const Statistic &statistic) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  statistic.print(os);
+  return out;
+}
+
+/// Serializes 'statistic' and parses the result back into a fresh instance,
+/// which is returned. Fails the test if parsing rejects what serializing wrote.
+template <typename Statistic>
+Statistic roundTrip(const Statistic &statistic) {
+  llvm::json::Value json = statistic.toJSON();
+  llvm::json::Path::Root root;
+  Statistic parsed;
+  EXPECT_TRUE(parsed.fromJSON(json, llvm::json::Path(root)))
+      << llvm::formatv("{0:2}", json).str();
+  return parsed;
+}
+
+/// Creates a fresh output directory holding a 'sim/report.txt' of 'report', as
+/// the II and stall statistics expect to find one. The directory is named after
+/// 'name' and must be removed by the caller.
+std::filesystem::path writeSimReport(llvm::StringRef name,
+                                     llvm::StringRef report) {
+  std::string seed =
+      std::to_string(::testing::UnitTest::GetInstance()->random_seed());
+  std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / (name.str() + "-" + seed);
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "sim");
+  std::ofstream os(dir / "sim" / "report.txt");
+  os << report.str();
+  return dir;
 }
 } // namespace
 
@@ -130,7 +172,140 @@ exit:
   EXPECT_NE(out.find("back edges:"), std::string::npos) << out;
   EXPECT_NE(out.find("max loop nesting depth:"), std::string::npos) << out;
 
+  // Every worker of a non-'--inplace' run reports through JSON, so a statistic
+  // has to survive being written out and read back unchanged.
+  EXPECT_EQ(printed(roundTrip(statistic)), out);
+
   std::filesystem::remove_all(dir);
+}
+
+// An empty statistic is what a category that never got a sample serializes as,
+// which the fuzzer still writes out and parses back.
+TEST(CFGComplexityTest, JSONRoundTripOfEmptyStatistic) {
+  CFGComplexityStatistic statistic;
+  EXPECT_EQ(printed(roundTrip(statistic)), printed(statistic));
+}
+
+// A statistic parsed from JSON has to be mergeable, as that is what the parent
+// process does with every report its workers hand back.
+TEST(IIStatisticTest, JSONRoundTripPreservesHistogramsAndMerges) {
+  // 'II=n/a' marks a window that ran a single iteration: it contributes to the
+  // iteration histogram only. 'depth=1/2' is one level out from the innermost
+  // loop of its nest, 'depth=2/2' is innermost.
+  std::filesystem::path dir = writeSimReport("ii-statistic", R"(
+II_INSTRUMENT: loop=outer depth=1/2 II=4.50 iterations=10
+II_INSTRUMENT: loop=inner depth=2/2 II=1.25 iterations=7
+II_INSTRUMENT: loop=inner depth=2/2 II=1.25 iterations=3
+II_INSTRUMENT: loop=once depth=1/1 II=n/a iterations=1
+)");
+
+  IIStatistic statistic;
+  statistic.update(dir);
+
+  IIStatistic parsed = roundTrip(statistic);
+  EXPECT_EQ(printed(parsed), printed(statistic));
+
+  // Fractional IIs and the per-depth breakdown both have to come back exactly,
+  // not rounded to the nearest integer.
+  EXPECT_NE(printed(parsed).find("II=1.25: 2 occurrence(s)"), std::string::npos)
+      << printed(parsed);
+  EXPECT_NE(printed(parsed).find("depth 0 (innermost)"), std::string::npos)
+      << printed(parsed);
+
+  // Merging the parsed statistic must land where merging the original does.
+  IIStatistic viaParsed, viaOriginal;
+  viaParsed.merge(statistic);
+  viaParsed.merge(parsed);
+  viaOriginal.merge(statistic);
+  viaOriginal.merge(statistic);
+  EXPECT_EQ(printed(viaParsed), printed(viaOriginal));
+
+  std::filesystem::remove_all(dir);
+}
+
+// The stall weights are stored summed and only divided by the program count
+// when printed, so serializing the printed shares instead of the raw weights
+// would quietly break merging. Pin the raw round trip down.
+TEST(StallStatisticTest, JSONRoundTripPreservesWeightsAndMerges) {
+  std::filesystem::path dir = writeSimReport("stall-statistic", R"(
+STALL_INSTRUMENT: cycle=0 stalled=0/4 backpressured=0/4
+STALL_INSTRUMENT: cycle=1 stalled=1/4 backpressured=2/4
+STALL_INSTRUMENT: cycle=2 stalled=1/4 backpressured=4/4
+STALL_INSTRUMENT: cycle=3 stalled=4/4 backpressured=0/4
+)");
+
+  StallStatistic statistic;
+  statistic.update(dir);
+
+  StallStatistic parsed = roundTrip(statistic);
+  EXPECT_EQ(printed(parsed), printed(statistic));
+
+  // Two of the four cycles sat at 25% stalled, i.e. half of this one program's
+  // cycles.
+  EXPECT_NE(printed(parsed).find("25.00%: 50.00% of cycles"), std::string::npos)
+      << printed(parsed);
+
+  // A parsed statistic merged with the original must weigh the two programs
+  // equally, exactly as merging two originals does.
+  StallStatistic viaParsed, viaOriginal;
+  viaParsed.merge(statistic);
+  viaParsed.merge(parsed);
+  viaOriginal.merge(statistic);
+  viaOriginal.merge(statistic);
+  EXPECT_EQ(printed(viaParsed), printed(viaOriginal));
+
+  std::filesystem::remove_all(dir);
+}
+
+// A malformed report has to be rejected rather than silently parsed as empty.
+TEST(StatisticJSONTest, RejectsMalformedJSON) {
+  llvm::json::Path::Root root;
+  IIStatistic ii;
+  llvm::json::Value notAnObject = "not an object";
+  EXPECT_FALSE(ii.fromJSON(notAnObject, llvm::json::Path(root)));
+
+  // 'ii' is present but is not an array of histogram entries.
+  llvm::json::Value wrongType = llvm::json::Object{
+      {"ii", 5},
+      {"iiByDepth", llvm::json::Array{}},
+      {"iterations", llvm::json::Array{}},
+  };
+  EXPECT_FALSE(ii.fromJSON(wrongType, llvm::json::Path(root)));
+
+  // 'stalled' and 'backpressured' are missing entirely.
+  StallStatistic stalls;
+  llvm::json::Value incomplete = llvm::json::Object{{"numCycles", 3}};
+  EXPECT_FALSE(stalls.fromJSON(incomplete, llvm::json::Path(root)));
+}
+
+// 'std::map's 'value_type' is a 'std::pair<const Key, std::size_t>', which the
+// 'std::pair<Key, std::size_t>' elements of the initializer list only convert
+// to element-wise. Class-type keys are what make the distinction observable.
+TEST(ProbabilityTableTest, InitializerListWithClassTypeKey) {
+  ProbabilityTable<std::string> table{{"a", 20}, {"b", 0}};
+
+  EXPECT_EQ(table.getWeight("a"), 20u);
+  EXPECT_EQ(table.getWeight("b"), 0u);
+}
+
+// Keys absent from the table keep the fallback weight, leaving them in a
+// shuffle rather than removing them from it.
+TEST(ProbabilityTableTest, AbsentKeyUsesFallbackWeight) {
+  ProbabilityTable<std::string> table{{"a", 20}};
+
+  EXPECT_EQ(table.getWeight("absent"),
+            ProbabilityTable<std::string>::FALLBACK_WEIGHT);
+}
+
+// Merging multiplies the weights of common keys. A key present in only one of
+// the tables is merged against the other's fallback weight.
+TEST(ProbabilityTableTest, InplaceMergeMultipliesWeights) {
+  ProbabilityTable<std::string> table{{"a", 20}, {"b", 3}};
+  table.inplaceMerge(ProbabilityTable<std::string>{{"a", 5}, {"c", 7}});
+
+  EXPECT_EQ(table.getWeight("a"), 100u);
+  EXPECT_EQ(table.getWeight("b"), 3u);
+  EXPECT_EQ(table.getWeight("c"), 7u);
 }
 
 template <typename TypeSystem>

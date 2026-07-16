@@ -35,6 +35,7 @@ add_llvm_executable(hls-fuzzer
         targets/BitwidthOptimizationsTarget.cpp
         targets/BitwidthTypeSystem.cpp
         targets/DynamaticTypeSystem.cpp
+        targets/HighIITypeSystem.cpp
         targets/LSQNoDepTypeSystem.cpp
         targets/LSQOptimizationsTarget.cpp
         targets/ResourceSharingTarget.cpp

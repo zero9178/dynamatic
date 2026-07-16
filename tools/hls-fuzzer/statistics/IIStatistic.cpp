@@ -1,5 +1,6 @@
 #include "IIStatistic.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/LineIterator.h"
@@ -111,4 +112,51 @@ void IIStatistic::print(llvm::raw_ostream &os) const {
     os << "    iterations=" << iters << ": " << count << " occurrence(s)\n";
   os << "  median iterations: "
      << llvm::format("%.2f", iterationCounts.median()) << '\n';
+}
+
+llvm::json::Value IIStatistic::toJSON() const {
+  // An array of '{depth, ii}' objects rather than an object keyed by depth, as
+  // JSON object keys can only be strings.
+  llvm::json::Array byDepth;
+  for (const auto &[depth, hist] : iiCountsByDepth)
+    byDepth.push_back(llvm::json::Object{
+        {"depth", depth},
+        {"ii", hist},
+    });
+
+  return llvm::json::Object{
+      {"ii", iiCounts},
+      {"iiByDepth", std::move(byDepth)},
+      {"iterations", iterationCounts},
+  };
+}
+
+bool IIStatistic::fromJSON(const llvm::json::Value &value,
+                           llvm::json::Path path) {
+  llvm::json::ObjectMapper mapper(value, path);
+  if (!mapper || !mapper.map("ii", iiCounts) ||
+      !mapper.map("iterations", iterationCounts))
+    return false;
+
+  const llvm::json::Array *byDepth = nullptr;
+  llvm::json::Path byDepthPath = path.field("iiByDepth");
+  if (const llvm::json::Object *object = value.getAsObject())
+    byDepth = object->getArray("iiByDepth");
+  if (!byDepth) {
+    byDepthPath.report("expected array");
+    return false;
+  }
+
+  iiCountsByDepth.clear();
+  for (const auto &[index, entry] : llvm::enumerate(*byDepth)) {
+    int depth;
+    Histogram<double> hist;
+    llvm::json::ObjectMapper entryMapper(entry, byDepthPath.index(index));
+    if (!entryMapper || !entryMapper.map("depth", depth) ||
+        !entryMapper.map("ii", hist))
+      return false;
+
+    iiCountsByDepth[depth].merge(hist);
+  }
+  return true;
 }

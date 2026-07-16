@@ -1,5 +1,7 @@
 #include "CFGComplexityStatistic.h"
 
+#include "Histogram.h"
+
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -13,9 +15,21 @@
 #include "llvm/Support/SourceMgr.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 
 using namespace dynamatic;
+
+namespace {
+/// The label each metric is reported and serialized under. Shared by 'print',
+/// 'toJSON' and 'fromJSON' so that the three cannot drift apart: 'fromJSON'
+/// only recognizes what 'toJSON' wrote.
+constexpr llvm::StringLiteral LOOPS_LABEL = "loops";
+constexpr llvm::StringLiteral MAX_LOOP_DEPTH_LABEL = "max loop nesting depth";
+constexpr llvm::StringLiteral BACK_EDGES_LABEL = "back edges";
+constexpr llvm::StringLiteral MAX_FAN_IN_LABEL = "max fan-in (in-degree)";
+constexpr llvm::StringLiteral MAX_PHI_ARITY_LABEL = "max phi arity";
+} // namespace
 
 CFGMetrics dynamatic::computeCFGMetrics(llvm::Module &module) {
   CFGMetrics metrics;
@@ -130,9 +144,54 @@ void CFGComplexityStatistic::merge(const CFGComplexityStatistic &rhs) {
 
 void CFGComplexityStatistic::print(llvm::raw_ostream &os) const {
   os << CATEGORY << " (gathered over " << numPrograms << " programs):\n";
-  loops.print(os, "loops", numPrograms);
-  maxLoopDepth.print(os, "max loop nesting depth", numPrograms);
-  backEdges.print(os, "back edges", numPrograms);
-  maxFanIn.print(os, "max fan-in (in-degree)", numPrograms);
-  maxPhiArity.print(os, "max phi arity", numPrograms);
+  loops.print(os, LOOPS_LABEL, numPrograms);
+  maxLoopDepth.print(os, MAX_LOOP_DEPTH_LABEL, numPrograms);
+  backEdges.print(os, BACK_EDGES_LABEL, numPrograms);
+  maxFanIn.print(os, MAX_FAN_IN_LABEL, numPrograms);
+  maxPhiArity.print(os, MAX_PHI_ARITY_LABEL, numPrograms);
+}
+
+llvm::json::Value CFGComplexityStatistic::toJSON() const {
+  // One histogram per metric, keyed by the same label 'print' reports it under.
+  return llvm::json::Object{
+      {"numPrograms", static_cast<uint64_t>(numPrograms)},
+      {"metrics",
+       llvm::json::Object{
+           {LOOPS_LABEL, countsToJSON(loops.counts)},
+           {MAX_LOOP_DEPTH_LABEL, countsToJSON(maxLoopDepth.counts)},
+           {BACK_EDGES_LABEL, countsToJSON(backEdges.counts)},
+           {MAX_FAN_IN_LABEL, countsToJSON(maxFanIn.counts)},
+           {MAX_PHI_ARITY_LABEL, countsToJSON(maxPhiArity.counts)},
+       }},
+  };
+}
+
+bool CFGComplexityStatistic::fromJSON(const llvm::json::Value &value,
+                                      llvm::json::Path path) {
+  llvm::json::ObjectMapper mapper(value, path);
+  if (!mapper || !mapper.map("numPrograms", numPrograms))
+    return false;
+
+  llvm::json::Path metricsPath = path.field("metrics");
+  const llvm::json::Object *metrics = value.getAsObject()->getObject("metrics");
+  if (!metrics) {
+    metricsPath.report("expected object");
+    return false;
+  }
+
+  // Parses the histogram stored under 'label' into 'histogram'.
+  auto parse = [&](llvm::StringLiteral label, Histogram &histogram) {
+    const llvm::json::Value *metric = metrics->get(label);
+    if (!metric) {
+      metricsPath.field(label).report("missing value");
+      return false;
+    }
+    return countsFromJSON(*metric, histogram.counts, metricsPath.field(label));
+  };
+
+  return parse(LOOPS_LABEL, loops) &&
+         parse(MAX_LOOP_DEPTH_LABEL, maxLoopDepth) &&
+         parse(BACK_EDGES_LABEL, backEdges) &&
+         parse(MAX_FAN_IN_LABEL, maxFanIn) &&
+         parse(MAX_PHI_ARITY_LABEL, maxPhiArity);
 }

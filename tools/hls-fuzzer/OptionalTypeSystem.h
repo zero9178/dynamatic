@@ -287,6 +287,14 @@ public:
     return subTypeSystem.getStatementProbabilityTable(*context);
   }
 
+  ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
+  getExistingScalarParameterProbabilityTable(const Context &context) {
+    if (!context)
+      return Base::getExistingScalarParameterProbabilityTable(context);
+
+    return subTypeSystem.getExistingScalarParameterProbabilityTable(*context);
+  }
+
 private:
   /// Wraps around the existing transfer functions in 'array' to add the ability
   /// of enabling and disabling the sub type system.

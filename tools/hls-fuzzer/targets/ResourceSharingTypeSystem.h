@@ -2,6 +2,7 @@
 #define DYNAMATIC_HLS_FUZZER_TARGET_RESOURCESHARINGTYPESYSTEM
 
 #include "DynamaticTypeSystem.h"
+#include "HighIITypeSystem.h"
 #include "SharingAffinityTypeSystem.h"
 #include "TerminationTypeSystem.h"
 #include "hls-fuzzer/ConjunctionTypeSystem.h"
@@ -19,17 +20,20 @@ namespace dynamatic::gen {
 ///   reusing operators and types that have already produced a
 ///   resource-shareable operation, so that '--sharing' has more actual
 ///   sharing opportunities to find in the generated program.
+/// * The 'HighIITypeSystem', which biases the generator towards assignments
+///   that read the variable they write, creating the loop-carried dependencies
+///   that force loops to have a high initiation interval.
 class ResourceSharingTypeSystem final
     : public ConjunctionTypeSystemBase<
           ResourceSharingTypeSystem, DynamaticTypeSystem, LimitTypeSystem,
           TerminationTypeSystem, SequenceLoopGeneratorTypeSystem,
-          SharingAffinityTypeSystem> {
+          SharingAffinityTypeSystem, HighIITypeSystem> {
 public:
   explicit ResourceSharingTypeSystem(Randomly &random)
       : ConjunctionTypeSystemBase(
             DynamaticTypeSystem(), LimitTypeSystem(),
             TerminationTypeSystem(random), SequenceLoopGeneratorTypeSystem(),
-            SharingAffinityTypeSystem()) {}
+            SharingAffinityTypeSystem(), HighIITypeSystem()) {}
 };
 } // namespace dynamatic::gen
 #endif

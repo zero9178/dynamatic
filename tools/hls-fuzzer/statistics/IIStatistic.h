@@ -4,6 +4,7 @@
 #include "Histogram.h"
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <filesystem>
@@ -24,6 +25,14 @@ public:
   void merge(const IIStatistic &rhs);
 
   void print(llvm::raw_ostream &os) const;
+
+  /// Returns an object holding the II histogram, its per-depth breakdown and
+  /// the iteration count histogram.
+  llvm::json::Value toJSON() const;
+
+  /// Replaces the samples with the ones described by 'value', which must have
+  /// been created by 'toJSON'.
+  bool fromJSON(const llvm::json::Value &value, llvm::json::Path path);
 
   constexpr static llvm::StringRef CATEGORY = "II";
 

@@ -10,6 +10,11 @@
 # generated*, so the numbers isolate the effect of the program generator on
 # loop/cycle/fan-in structure, achievable sharing, and initiation intervals.
 #
+# Each run writes its statistics to "$OUTPUT_DIR/<target>.json" via the fuzzer's
+# '--json-output', which is what plot_statistics.py consumes:
+#
+#   plot_statistics.py <out>/random-c.json <out>/resource-sharing.json
+#
 # Usage:
 #   compare-generators.sh [DURATION] [THREADS] [OUTPUT_DIR]
 #
@@ -39,61 +44,76 @@ if [[ ! -x "$HLS_FUZZER" ]]; then
   exit 1
 fi
 
+TARGETS=(random-c resource-sharing)
+
 mkdir -p "$OUTPUT_DIR"
 
-# Runs one target for DURATION and writes its final statistics block to
-# "$OUTPUT_DIR/<target>.stats.txt".
+# Runs one target for DURATION, leaving its statistics in
+# "$OUTPUT_DIR/<target>.json".
 #   $1: target name
 run_target() {
   local target="$1"
   local run_dir="$OUTPUT_DIR/$target"
   local log="$OUTPUT_DIR/$target.log"
-  local stats="$OUTPUT_DIR/$target.stats.txt"
+  local stats="$OUTPUT_DIR/$target.json"
 
   rm -rf "$run_dir"
   mkdir -p "$run_dir"
+  rm -f "$stats"
 
   echo ">>> Running target '$target' for $DURATION ($THREADS threads)..." >&2
   # 'timeout' sends SIGTERM at DURATION; the fuzzer then stops claiming new
-  # programs, lets in-flight verifications finish, and prints a final report.
+  # programs, lets in-flight verifications finish, and writes a final report.
   # '-k 60s' hard-kills if a straggler verification runs long after that.
+  #
+  # The report is rewritten as programs are verified and every write is atomic,
+  # so even a hard kill leaves a complete report rather than a truncated one.
+  # The log therefore carries only diagnostics.
   (
     cd "$run_dir"
     timeout -k 60s "$DURATION" "$HLS_FUZZER" --target "$target" \
-      -j "$THREADS" --statistics
+      -j "$THREADS" --statistics --json-output "$stats"
   ) >"$log" 2>&1 || true
 
-  # Extract the final statistics block: everything printed after the "Final
-  # statistics" marker. If the run was hard-killed before it could print one,
-  # fall back to the last heartbeat's block (everything after the last
-  # "Current test rate:" line).
-  if grep -q "===== Final statistics =====" "$log"; then
-    awk '/===== Final statistics =====/{found=1; next} found' "$log" >"$stats"
-  else
-    tac "$log" | awk '/Current test rate:/{exit} {print}' | tac >"$stats"
+  if [[ ! -s "$stats" ]]; then
+    echo "error: target '$target' produced no statistics; see $log" >&2
+    return 1
   fi
 
   echo ">>> Target '$target' done; statistics in $stats" >&2
 }
 
-run_target random-c
-run_target resource-sharing
+for target in "${TARGETS[@]}"; do
+  run_target "$target"
+done
 
-# Report the two runs side by side.
-print_section() {
-  local target="$1"
-  echo
-  echo "########################################################################"
-  echo "# $target"
-  echo "########################################################################"
-  cat "$OUTPUT_DIR/$target.stats.txt"
-}
-
+# Report the two runs side by side. The JSON files are the artifact the plotting
+# script reads; this is only a glance at how far each run got.
 echo
 echo "======================================================================"
-echo " Comparison: random-c vs resource-sharing  (each ran for $DURATION)"
+echo " Comparison: ${TARGETS[*]}  (each ran for $DURATION)"
 echo "======================================================================"
-print_section random-c
-print_section resource-sharing
+for target in "${TARGETS[@]}"; do
+  python3 - "$OUTPUT_DIR/$target.json" "$target" <<'EOF'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+
+categories = ", ".join(sorted(report["statistics"])) or "(none)"
+print(f"\n# {sys.argv[2]}")
+print(f"  programs tested:  {report['numPrograms']}")
+print(f"  bugs found:       {report['numBugs']}")
+print(f"  tests per second: {report['testsPerSecond']:.3f}")
+print(f"  statistics:       {categories}")
+EOF
+done
+
 echo
-echo "Raw logs: $OUTPUT_DIR/{random-c,resource-sharing}.log"
+echo "Raw logs:   $OUTPUT_DIR/<target>.log"
+echo "Statistics: $OUTPUT_DIR/<target>.json"
+echo
+echo "Plot them with:"
+echo "  $DYNAMATIC_DIR/plot_statistics.py \\"
+echo "      $OUTPUT_DIR/random-c.json $OUTPUT_DIR/resource-sharing.json"
