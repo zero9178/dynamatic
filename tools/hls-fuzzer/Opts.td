@@ -22,8 +22,8 @@ def single_process : Flag<["--"], "single-process">,
 // help text as it is not meant to be used directly; '--single-process' is what
 // does the same in this process.
 def run_as_worker_subprocess : Separate<["--"], "run-as-worker-subprocess">,
-                               MetaVarName<"<dir>">,
-                               Flags<[HelpHidden]>;
+                     MetaVarName<"<dir>">,
+                     Flags<[HelpHidden]>;
 def help : Flag<["--"], "help">, HelpText<"displays this help text">;
 
 // Bare '--statistics' enables reporting of all statistics, while
