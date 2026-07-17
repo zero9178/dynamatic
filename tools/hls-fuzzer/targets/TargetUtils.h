@@ -7,6 +7,19 @@
 
 namespace dynamatic {
 
+/// Clock period, in nanoseconds, requested for every dynamatic invocation. The
+/// frontend's 4ns default leaves the FPGA'20 buffer placement MILP infeasible
+/// for a fair share of generated programs, which fails the flow with 'Failed to
+/// place smart buffers' before it ever reaches simulation. Relaxing the period
+/// keeps those programs in the corpus instead of losing them to an
+/// unsatisfiable timing constraint.
+constexpr unsigned TARGET_CLOCK_PERIOD_NS = 8;
+
+/// Returns the root of the dynamatic source tree the dynamatic executable at
+/// 'dynamaticPath' was built from, i.e. the directory containing the 'data',
+/// 'include' and 'tools' directories.
+std::filesystem::path getDynamaticSourceRoot(llvm::StringRef dynamaticPath);
+
 /// Options to use when running dynamatic.
 struct DynamaticOptions {
   enum BufferAlgorithm {

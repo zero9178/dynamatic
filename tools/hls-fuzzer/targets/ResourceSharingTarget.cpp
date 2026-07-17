@@ -50,6 +50,19 @@ private:
   mutable CFGComplexityStatistic cfgComplexityStatistic;
 };
 
+/// Returns the latency model backing 'ResourceSharingTypeSystem', built for the
+/// clock period every generated program is compiled with.
+/// The model is identical for every program and every worker thread, so it is
+/// built once rather than re-reading and re-parsing the timing models for each
+/// generated program.
+const gen::SpineLatencyModel &getSpineLatencyModel(const Options &options) {
+  static gen::SpineLatencyModel model(
+      getDynamaticSourceRoot(options.dynamaticExecutablePath) / "data" /
+          "components.json",
+      TARGET_CLOCK_PERIOD_NS);
+  return model;
+}
+
 } // namespace
 
 std::unique_ptr<AbstractWorker>
@@ -60,7 +73,12 @@ ResourceSharingTarget::createWorker(const Options &options,
 
 void ResourceSharingWorker::generate(llvm::raw_ostream &os,
                                      llvm::StringRef functionName) {
-  gen::ResourceSharingTypeSystem resourceSharingTypeSystem(random);
+  gen::ResourceSharingTypeSystem resourceSharingTypeSystem(
+      random, getSpineLatencyModel(options));
+  // Record the II the loops were built for: it is drawn anew for every program
+  // and is otherwise nowhere to be seen in a reproducer.
+  os << "// Loops generated for an initiation interval of "
+     << resourceSharingTypeSystem.getTargetII() << ".\n";
   gen::BasicCGenerator generator(random, resourceSharingTypeSystem);
   generator.generate(os, functionName);
 }

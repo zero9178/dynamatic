@@ -250,6 +250,14 @@ public:
     });
   }
 
+  bool discardArrayAssignmentStatement(const Context &context) {
+    return combineDiscard(
+        [&](auto &&typeSystem, auto &&context) {
+          return typeSystem.discardArrayAssignmentStatement(context);
+        },
+        context);
+  }
+
   TransferFnArray<ast::ArrayAssignmentStatement>
   getArrayAssignmentStatementTransferFns() override {
     return combineGetTransferFns<ast::ArrayAssignmentStatement>(

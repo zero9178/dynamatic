@@ -7,13 +7,18 @@
 constexpr std::string_view EXECUTE_SCRIPT = "execute.sh";
 constexpr std::string_view SHELL = "bash";
 
-/// Clock period, in nanoseconds, requested for every dynamatic invocation. The
-/// frontend's 4ns default leaves the FPGA'20 buffer placement MILP infeasible
-/// for a fair share of generated programs, which fails the flow with 'Failed to
-/// place smart buffers' before it ever reaches simulation. Relaxing the period
-/// keeps those programs in the corpus instead of losing them to an
-/// unsatisfiable timing constraint.
-constexpr unsigned TARGET_CLOCK_PERIOD_NS = 8;
+std::filesystem::path
+dynamatic::getDynamaticSourceRoot(llvm::StringRef dynamaticPath) {
+  // Assume the source root is a parent directory of the dynamatic executable
+  // and contains the scripts directory used to implement the various commands.
+  std::filesystem::path root = dynamaticPath.str();
+  while (!root.empty()) {
+    root = root.parent_path();
+    if (exists(root / "tools" / "dynamatic" / "scripts"))
+      break;
+  }
+  return root;
+}
 
 dynamatic::AbstractWorker::VerificationResult
 dynamatic::writeAndPerformShellScriptForTesting(
@@ -87,15 +92,8 @@ compile
 void dynamatic::outputDynamaticInvocation(
     llvm::raw_ostream &os, const std::filesystem::path &sourceFile,
     llvm::StringRef dynamaticPath, llvm::StringRef script) {
-  // Compute the dynamatic home path by assuming it's a parent directory of the
-  // dynamatic executable and contains the scripts directory used to implement
-  // the various commands.
-  std::filesystem::path dynamaticSourceRoot = dynamaticPath.str();
-  while (!dynamaticSourceRoot.empty()) {
-    dynamaticSourceRoot = dynamaticSourceRoot.parent_path();
-    if (exists(dynamaticSourceRoot / "tools" / "dynamatic" / "scripts"))
-      break;
-  }
+  std::filesystem::path dynamaticSourceRoot =
+      getDynamaticSourceRoot(dynamaticPath);
 
   os << "set -o pipefail\n";
   os << "exec 5>&1\n";

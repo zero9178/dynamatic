@@ -36,17 +36,20 @@ add_llvm_executable(hls-fuzzer
         targets/BitwidthOptimizationsTarget.cpp
         targets/BitwidthTypeSystem.cpp
         targets/DynamaticTypeSystem.cpp
-        targets/HighIITypeSystem.cpp
+        targets/ExactIITypeSystem.cpp
         targets/LSQNoDepTypeSystem.cpp
         targets/LSQOptimizationsTarget.cpp
         targets/ResourceSharingTarget.cpp
         targets/RandomCTarget.cpp
         targets/SharingAffinityTypeSystem.cpp
+        targets/SpineLatencyModel.cpp
         targets/TerminationTypeSystem.cpp
         targets/TargetUtils.cpp
 )
 llvm_update_compile_flags(hls-fuzzer)
-target_link_libraries(hls-fuzzer PRIVATE MLIRSupport MLIRParser DynamaticHandshake DynamaticHLSFuzzer LLVMCore LLVMAnalysis LLVMIRReader)
+# 'DynamaticSupport' is linked for 'TimingDatabase', which 'SpineLatencyModel'
+# uses to read the very timing models buffer placement is driven by.
+target_link_libraries(hls-fuzzer PRIVATE MLIRSupport MLIRParser DynamaticHandshake DynamaticSupport DynamaticHLSFuzzer LLVMCore LLVMAnalysis LLVMIRReader)
 target_include_directories(hls-fuzzer PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # Also keep dynamatic up-to-date such that we are always testing the up-to-date verison.
 add_dependencies(hls-fuzzer DynamaticHLSFuzzerOptsTableGen dynamatic)
