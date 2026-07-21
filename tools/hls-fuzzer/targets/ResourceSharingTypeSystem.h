@@ -24,6 +24,7 @@ namespace dynamatic::gen {
 ///   reusing operators and types that have already produced a
 ///   resource-shareable operation, so that '--sharing' has more actual
 ///   sharing opportunities to find in the generated program.
+///   TEMPORARILY DISABLED for the ongoing experiment.
 /// * The 'ExactIITypeSystem', which gives every scalar assignment in a loop a
 ///   loop-carried dependency of one exact latency, drawn anew for each
 ///   generated program. Programs therefore spread evenly over a range of
@@ -33,7 +34,7 @@ class ResourceSharingTypeSystem final
     : public ConjunctionTypeSystemBase<
           ResourceSharingTypeSystem, DynamaticTypeSystem, LimitTypeSystem,
           TerminationTypeSystem, SequenceLoopGeneratorTypeSystem,
-          SharingAffinityTypeSystem, ExactIITypeSystem> {
+          /*SharingAffinityTypeSystem,*/ ExactIITypeSystem> {
   /// Inclusive bounds of the uniformly drawn initiation interval every loop of
   /// a generated program is built for.
   constexpr static std::size_t MIN_TARGET_II = 1;
@@ -96,7 +97,7 @@ private:
               return options;
             }()),
             TerminationTypeSystem(random), SequenceLoopGeneratorTypeSystem(),
-            SharingAffinityTypeSystem(),
+            /*SharingAffinityTypeSystem(),*/
             ExactIITypeSystem(random, latencies, targetII,
                               MAX_OFF_SPINE_EXPRESSION_DEPTH,
                               MAX_EXPRESSION_DEPTH)),

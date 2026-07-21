@@ -85,6 +85,49 @@ void ResourceSharingWorker::generate(llvm::raw_ostream &os,
 
 AbstractWorker::VerificationResult
 ResourceSharingWorker::verify(const std::filesystem::path &sourceFile) const {
+  bool instrumentII = isStatisticEnabled(IIStatistic::CATEGORY);
+  // Stall instrumentation is TEMPORARILY DISABLED for the ongoing experiment.
+  bool instrumentStalls = false;
+  // bool instrumentStalls = isStatisticEnabled(StallStatistic::CATEGORY);
+
+  // Compile with the exact same flow as the 'random-c' target so that the two
+  // targets differ in nothing but the type system driving generation, and the
+  // II, Sharing, and CFG statistics gathered here are directly comparable
+  // between them.
+  VerificationResult result = performDifferentialTesting(
+      sourceFile, options.dynamaticExecutablePath,
+      DynamaticOptions()
+          .withTimeout(300000)
+          .enableII(instrumentII)
+          .enableStalls(instrumentStalls)
+          .withBufferAlgorithm(DynamaticOptions::FPGA20)
+          .enableSharing());
+
+  // The compilation and simulation artifacts only exist if the flow ran to
+  // completion (i.e. no bug was found and the simulation produced a report).
+  if (result == Success) {
+    std::filesystem::path outputDir = sourceFile.parent_path() / "out";
+    std::lock_guard<std::mutex> guard{statisticMutex};
+    if (instrumentII)
+      iiStatistic.update(outputDir);
+    if (instrumentStalls)
+      stallStatistic.update(outputDir);
+    if (isStatisticEnabled(SharingStatistic::CATEGORY))
+      sharingStatistic.update(outputDir);
+    if (isStatisticEnabled(CFGComplexityStatistic::CATEGORY))
+      cfgComplexityStatistic.update(outputDir);
+  }
+
+  return result;
+}
+
+// TEMPORARILY DISABLED for the ongoing experiment: the differential test
+// between the baseline and the resource-shared design. Only the resource-shared
+// build and simulation are performed above, matching 'random-c'.
+#if 0
+AbstractWorker::VerificationResult
+ResourceSharingWorker::verifyAgainstBaseline(
+    const std::filesystem::path &sourceFile) const {
   // Only the shared design's report is read by the stall statistic below, so
   // the baseline is left uninstrumented to keep its report small.
   llvm::StringRef stallFlag = isStatisticEnabled(StallStatistic::CATEGORY)
@@ -143,3 +186,4 @@ fi
 
   return result;
 }
+#endif

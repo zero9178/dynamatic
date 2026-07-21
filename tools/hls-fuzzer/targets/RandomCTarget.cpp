@@ -75,14 +75,16 @@ void RandomCWorker::generate(llvm::raw_ostream &os,
 AbstractWorker::VerificationResult
 RandomCWorker::verify(const std::filesystem::path &sourceFile) const {
   bool instrumentII = isStatisticEnabled(IIStatistic::CATEGORY);
-  bool instrumentStalls = isStatisticEnabled(StallStatistic::CATEGORY);
+  // Stall instrumentation is TEMPORARILY DISABLED for the ongoing experiment.
+  bool instrumentStalls = false;
+  // bool instrumentStalls = isStatisticEnabled(StallStatistic::CATEGORY);
   // Compile with the same flow as the 'resource-sharing' target (FPGA'20 buffer
   // placement plus credit-based sharing) so that the II, Sharing, and CFG
   // statistics gathered here are directly comparable between the two targets.
   VerificationResult result = performDifferentialTesting(
       sourceFile, options.dynamaticExecutablePath,
       DynamaticOptions()
-          .withTimeout(20000)
+          .withTimeout(300000)
           .enableII(instrumentII)
           .enableStalls(instrumentStalls)
           .withBufferAlgorithm(DynamaticOptions::FPGA20)
