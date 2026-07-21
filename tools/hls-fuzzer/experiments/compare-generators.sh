@@ -117,3 +117,6 @@ echo
 echo "Plot them with:"
 echo "  $DYNAMATIC_DIR/plot_statistics.py \\"
 echo "      $OUTPUT_DIR/random-c.json $OUTPUT_DIR/resource-sharing.json"
+echo
+echo "Plot the II system's wanted-vs-achieved accuracy (resource-sharing only) with:"
+echo "  $DYNAMATIC_DIR/plot_exact_ii.py $OUTPUT_DIR/resource-sharing.json"
