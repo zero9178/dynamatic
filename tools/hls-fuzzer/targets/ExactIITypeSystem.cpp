@@ -3,71 +3,46 @@
 using namespace dynamatic;
 using namespace dynamatic::gen;
 
-/// Weight of a variable relative to the other expressions once a spine's
-/// latency is fully covered. Without it the generator would keep growing the
-/// spine with zero-latency operators until it runs out of spine depth, since
-/// operators are much more likely than variables by default (see
-/// 'DepthTypeSystem::getExpressionProbabilityTable'). The spine terminates in
-/// the recurrence variable either way, this merely makes it do so early.
-constexpr static std::size_t RECURRENCE_VARIABLE_WEIGHT = 100;
-
 ExactIITypeSystem::ExactIITypeSystem(Randomly &random,
                                      const SpineLatencyModel &latencies,
                                      std::size_t targetII,
-                                     std::size_t maxOffSpineDepth,
-                                     std::size_t maxExpressionDepth)
+                                     std::size_t maxOffSpineDepth)
     : random(random), latencies(latencies), targetII(targetII),
-      maxOffSpineDepth(maxOffSpineDepth) {
-  (void)maxExpressionDepth;
-#ifndef NDEBUG
-  bool anyRealizable = false;
-  for (ast::PrimitiveType::Type type : ast::PrimitiveType::ALL_PRIMITIVES) {
-    if (!latencies.isRealizable(type, targetII))
-      continue;
+      maxOffSpineDepth(maxOffSpineDepth) {}
 
-    anyRealizable = true;
-    assert(getMaxSpineDepth(type) < maxExpressionDepth &&
-           "the expression depth limit must never cut a spine short");
-  }
-  assert(anyRealizable && "target II must be realizable by at least one type");
-#endif
-}
+bool ExactIITypeSystem::canStartSpine(ast::PrimitiveType type) const {
+  auto fits = [&](std::optional<std::size_t> latency) {
+    return latency && *latency > 0 && *latency <= targetII;
+  };
 
-bool ExactIITypeSystem::canContinueSpine(const ExactIITypingContext &context,
-                                         std::size_t latency) const {
-  const SpinePosition &spine = *context.spine;
-  if (latency > spine.remainingLatency)
-    return false;
-
-  ast::PrimitiveType type = *context.recurrenceType;
-  std::size_t leftover = spine.remainingLatency - latency;
-  if (!latencies.isRealizable(type, leftover))
-    return false;
-
-  return spine.depth + 1 + latencies.getMinNodeCount(type, leftover) <=
-         getMaxSpineDepth(type);
+  for (ast::BinaryExpression::Op op : enumRange<ast::BinaryExpression::Op>())
+    if (fits(latencies.getBinaryLatency(op, type)))
+      return true;
+  return fits(latencies.getArrayReadLatency(type)) ||
+         fits(latencies.getSelectLatency(type));
 }
 
 ExactIITypingContext ExactIITypeSystem::descend(ExactIITypingContext context,
                                                 bool carriesSpine,
                                                 std::size_t latency) {
-  if (!context.spine) {
+  if (!context.remainingLatency) {
     context.offSpineDepth++;
     return context;
   }
 
   if (!carriesSpine) {
     // The subelement hangs off the spine: it is the root of a freely generated
-    // expression and its depth is counted from here.
-    context.spine.reset();
+    // expression and its depth is counted from here. The recurrence variable
+    // and type are kept so the freely generated part still knows it is inside a
+    // recurrence (see 'discardExistingScalarParameter' and 'discardScalarType')
+    context.remainingLatency.reset();
     context.offSpineDepth = 0;
     return context;
   }
 
-  assert(latency <= context.spine->remainingLatency &&
+  assert(latency <= *context.remainingLatency &&
          "operator must have been discarded");
-  context.spine->remainingLatency -= latency;
-  context.spine->depth++;
+  *context.remainingLatency -= latency;
   return context;
 }
 
@@ -78,30 +53,15 @@ bool ExactIITypeSystem::discardScalarType(
   if (!primitive)
     return false;
 
-  // Partition the arrays: an array that is read is only ever read (and must be
-  // an integer array, as a load is the only fine-grained operator and only an
-  // integer recurrence can pass through a load's index), an array that is
-  // written is only ever written. No array is thus both read and written, which
-  // is what rules out memory-carried recurrences and keeps loads served by a
-  // memory controller rather than an LSQ. Note that this is enforced on an
-  // array's element type since that is what an array is generated from.
-  switch (context.arrayAccess) {
-  case ArrayAccess::None:
-    break;
-  case ArrayAccess::Load:
-    if (!primitive->isInteger())
-      return true;
-    break;
-  case ArrayAccess::Store:
-    if (primitive->isInteger())
-      return true;
-    break;
-  }
+  if (context.spineLoadArray)
+    // The array of a spine load: its element type is the type of the value that
+    // flows up the spine, so it must be exactly the (integer) recurrence type.
+    return !context.recurrenceType || *primitive != *context.recurrenceType;
 
   if (context.isLoopAssignmentTarget)
-    // The assignment must be able to build a spine of exactly the target II out
-    // of the operators of its target's own type.
-    return !latencies.isRealizable(*primitive, targetII);
+    // The assignment must be able to get a recurrence off the ground out of the
+    // operators of its target's own type.
+    return !canStartSpine(*primitive);
 
   if (!context.recurrenceType || context.recurrenceType->isInteger())
     // Integer operators have the same latency at every bitwidth, and
@@ -114,18 +74,28 @@ bool ExactIITypeSystem::discardScalarType(
   // floating-point operand would promote the operator to that wider type, and
   // with it to a different latency. Only floating-point operands are a problem,
   // though: an integer operand is harmlessly converted to the operator's
-  // floating-point type, and that conversion sits off the spine and does not
-  // count towards its latency. Integer types must therefore stay available, not
-  // least because 'DynamaticTypeSystem' forces some operands (e.g. those of a
-  // bitwise operator nested in a condition) to be integers; discarding those
-  // too would leave no generatable type at all.
+  // floating-point type. Integer types must therefore stay available, not least
+  // because 'DynamaticTypeSystem' forces some operands (e.g. an array read's
+  // index) to be integers.
   return !primitive->isInteger() &&
          primitive->getType() != context.recurrenceType->getType();
 }
 
+bool ExactIITypeSystem::discardReturnType(
+    const ast::ReturnType &returnType,
+    const ExactIITypingContext &context) const {
+  return llvm::TypeSwitch<ast::ReturnType, bool>(returnType)
+      // Force a scalar return: a 'void' kernel observes nothing, so all its
+      // recurrences (and their loops) would be optimized away.
+      .Case([](const ast::VoidType *) { return true; })
+      .Case([&](const ast::ScalarType *scalar) {
+        return discardScalarType(*scalar, context);
+      });
+}
+
 bool ExactIITypeSystem::discardBinaryExpression(
     ast::BinaryExpression::Op op, const ExactIITypingContext &context) const {
-  if (!context.spine)
+  if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
   std::optional<std::size_t> latency =
@@ -133,17 +103,9 @@ bool ExactIITypeSystem::discardBinaryExpression(
   return !latency || !canContinueSpine(context, *latency);
 }
 
-bool ExactIITypeSystem::discardCastExpression(
-    const ExactIITypingContext &context) const {
-  if (!context.spine)
-    return isOffSpineDepthExhausted(context);
-
-  return !canContinueSpine(context, SpineLatencyModel::getCastLatency());
-}
-
 bool ExactIITypeSystem::discardConditionalExpression(
     const ExactIITypingContext &context) const {
-  if (!context.spine)
+  if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
   // A spine passes through one of the two values of a conditional expression,
@@ -156,7 +118,7 @@ bool ExactIITypeSystem::discardConditionalExpression(
 
 bool ExactIITypeSystem::discardArrayReadExpression(
     const ExactIITypingContext &context) const {
-  if (!context.spine)
+  if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
   // A spine can only pass through an array read's index, never through the
@@ -171,7 +133,7 @@ ExactIITypeSystem::discardConstant(const ast::Constant &constant,
                                    const ExactIITypingContext &context) {
   // A spine must terminate in a read of the recurrence variable, never in a
   // constant.
-  if (context.spine)
+  if (context.remainingLatency)
     return std::nullopt;
 
   return Super::discardConstant(constant, context);
@@ -180,30 +142,36 @@ ExactIITypeSystem::discardConstant(const ast::Constant &constant,
 bool ExactIITypeSystem::discardExistingScalarParameter(
     const ast::ScalarParameter &parameter,
     const ExactIITypingContext &context) {
-  // Every scalar assignment in a loop writes to a freshly created variable. See
-  // the class comment for what this buys.
+  // Every innermost-loop assignment writes to a freshly created variable, so no
+  // variable is written twice in one loop and the recurrence variable is the
+  // newest one when its right-hand side is generated.
   if (context.isLoopAssignmentTarget)
     return true;
 
   if (Super::discardExistingScalarParameter(parameter, context))
     return true;
 
-  if (!context.spine)
-    // Off the spine the recurrence variable must not be read: that would form a
-    // second path from the variable back to itself, of a latency this type
-    // system does not control. Everything else is fair game.
-    return parameter.getName() == context.recurrenceVariable;
+  if (context.remainingLatency)
+    // On the spine only the recurrence variable may be read, and (unlike a
+    // previous incarnation) it may be read at any remaining latency: reading it
+    // early merely ends the recurrence short of the wanted II.
+    return parameter.getName() != context.recurrenceVariable;
 
-  // A spine terminates in the recurrence variable and does so only once its
-  // latency is fully covered. Reading any other variable would end the
-  // recurrence in a variable that is not part of it, reading the recurrence
-  // variable too early would make the recurrence too short.
-  return parameter.getName() != context.recurrenceVariable ||
-         context.spine->remainingLatency != 0;
+  if (!context.recurrenceVariable.empty())
+    // Off the spine but inside a recurrence: read no scalar variable at all.
+    // The recurrence variable would form a second path back to itself, and any
+    // other variable a second use in the loop; array reads take their place.
+    return true;
+
+  return false;
 }
 
 TransferFnArray<ast::StructuredForStatement>
 ExactIITypeSystem::getStructuredForStatementTransferFns() {
+  // Decide, per loop, whether it is an innermost loop. Most loops are, so nests
+  // stay shallow. An innermost loop carries recurrences and holds no nested
+  // loop; a non-innermost one holds only nested loops.
+  bool innermost = random.getInteger<unsigned>(0, 2) != 0;
   return {
       /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
       // The bounds are evaluated by the loop but are not part of its body: they
@@ -214,8 +182,9 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
       /*step=*/copyFromInput<ast::StructuredForStatement>(),
       /*body=*/
       TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [innermost](ExactIITypingContext context) {
             context.inLoop = true;
+            context.inInnermostLoop = innermost;
             return context;
           }),
       /*output=*/copyInputToOutput<ast::StructuredForStatement>(),
@@ -228,7 +197,7 @@ ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
       /*target=*/
       TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
           [](ExactIITypingContext context) {
-            context.isLoopAssignmentTarget = context.inLoop;
+            context.isLoopAssignmentTarget = context.inInnermostLoop;
             return context;
           }),
       /*value=*/
@@ -239,17 +208,27 @@ ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
                                 const ast::ScalarParameter &target) {
             // Note that depending on the target forces it to be generated
             // before the value, which is what makes its name and type available
-            // here.
-            if (!context.inLoop)
+            // here. Top-level assignments (not in an innermost loop) are freely
+            // generated straight-line code.
+            if (!context.inInnermostLoop)
               return context;
 
             context.recurrenceVariable = target.getName().str();
             context.recurrenceType =
                 llvm::cast<ast::PrimitiveType>(target.getDataType());
-            context.spine = SpinePosition{targetII, /*depth=*/0};
+            context.remainingLatency = targetII;
             return context;
           }),
-      /*output=*/copyInputToOutput<ast::ScalarAssignmentStatement>(),
+      /*output=*/
+      OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
+          [this](const ast::ScalarAssignmentStatement &node,
+                 ExactIITypingContext context) {
+            // Record the recurrence variable so it can be kept alive after the
+            // loop (see 'getExistingScalarParameterProbabilityTable').
+            if (context.inInnermostLoop)
+              recurrenceVariables.insert(node.getVariable().str());
+            return context;
+          }),
   };
 }
 
@@ -264,7 +243,7 @@ ExactIITypeSystem::getBinaryExpressionTransferFns(
     return TransferFn<ast::BinaryExpression, INPUT_DEPENDENCY>(
         [this, op, carriesSpine](ExactIITypingContext context) {
           std::size_t latency = 0;
-          if (context.spine)
+          if (context.remainingLatency)
             // The operator is known to be modeled: an expression on a spine is
             // otherwise discarded by 'discardBinaryExpression'.
             latency = *latencies.getBinaryLatency(op, *context.recurrenceType);
@@ -298,17 +277,14 @@ ExactIITypeSystem::getUnaryExpressionTransferFns(ast::UnaryExpression::Op op) {
 TransferFnArray<ast::CastExpression>
 ExactIITypeSystem::getCastExpressionTransferFns() {
   return {
-      /*target type=*/
-      TransferFn<ast::CastExpression, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
-            return descend(std::move(context), /*carriesSpine=*/false,
-                                /*latency=*/0);
-          }),
+      /*target type=*/copyFromInput<ast::CastExpression>(),
+      // Cast expressions never carry a spine (see 'discardCastExpression'), so
+      // the operand is always the root of a freely generated expression.
       /*operand=*/
       TransferFn<ast::CastExpression, INPUT_DEPENDENCY>(
           [](ExactIITypingContext context) {
-            return descend(std::move(context), /*carriesSpine=*/true,
-                                SpineLatencyModel::getCastLatency());
+            return descend(std::move(context), /*carriesSpine=*/false,
+                           /*latency=*/0);
           }),
       /*output=*/copyInputToOutput<ast::CastExpression>(),
   };
@@ -324,7 +300,7 @@ ExactIITypeSystem::getConditionalExpressionTransferFns() {
     return TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
         [this, carriesSpine](ExactIITypingContext context) {
           std::size_t latency = 0;
-          if (context.spine)
+          if (context.remainingLatency)
             latency = *latencies.getSelectLatency(*context.recurrenceType);
 
           return descend(std::move(context), carriesSpine, latency);
@@ -336,7 +312,7 @@ ExactIITypeSystem::getConditionalExpressionTransferFns() {
       TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
           [](ExactIITypingContext context) {
             return descend(std::move(context), /*carriesSpine=*/false,
-                                /*latency=*/0);
+                           /*latency=*/0);
           }),
       /*true value=*/valueTransferFn(spineIntoTrueVal),
       /*false value=*/valueTransferFn(!spineIntoTrueVal),
@@ -347,32 +323,27 @@ ExactIITypeSystem::getConditionalExpressionTransferFns() {
 TransferFnArray<ast::ArrayReadExpression>
 ExactIITypeSystem::getArrayReadExpressionTransferFns() {
   return {
-      // The array keeps the recurrence's type: the read's result type is the
-      // array's element type, and a spine's operators only have the latency
-      // attributed to them if all their operands share one type.
       /*array parameter=*/
       TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
           [](ExactIITypingContext context) {
+            // The array itself hangs off the spine. If the read is on the spine
+            // (its index carries it) the loaded value flows up the spine, so
+            // its element type must match the recurrence's.
+            bool onSpine = context.remainingLatency.has_value();
             context = descend(std::move(context), /*carriesSpine=*/false,
                               /*latency=*/0);
-            // The array being read must be an integer, read-only array.
-            context.arrayAccess = ArrayAccess::Load;
+            context.spineLoadArray = onSpine;
             return context;
           }),
       /*index=*/
       TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
           [this](ExactIITypingContext context) {
-            if (!context.spine) {
-              // An index is an integer expression, which a floating-point
-              // right-hand side would otherwise have no scalar type available
-              // for at all (see 'discardScalarType').
-              context.recurrenceType.reset();
+            if (!context.remainingLatency)
               return descend(std::move(context), /*carriesSpine=*/false,
                              /*latency=*/0);
-            }
 
             // A spine only ever reaches an index if the recurrence is of
-            // integer type, in which case no type is pinned down anyway.
+            // integer type, in which case no floating-point type is pinned.
             return descend(
                 std::move(context), /*carriesSpine=*/true,
                 *latencies.getArrayReadLatency(*context.recurrenceType));
@@ -381,30 +352,27 @@ ExactIITypeSystem::getArrayReadExpressionTransferFns() {
   };
 }
 
-TransferFnArray<ast::ArrayAssignmentStatement>
-ExactIITypeSystem::getArrayAssignmentStatementTransferFns() {
-  return {
-      /*array parameter=*/
-      TransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
-            // The array being written must be a floating-point, write-only
-            // array.
-            context.arrayAccess = ArrayAccess::Store;
-            return context;
-          }),
-      // The index and value are freely generated expressions: an array
-      // assignment is a statement and thus never on a spine.
-      /*index=*/copyFromInput<ast::ArrayAssignmentStatement>(),
-      /*value=*/copyFromInput<ast::ArrayAssignmentStatement>(),
-      /*output=*/copyInputToOutput<ast::ArrayAssignmentStatement>(),
-  };
-}
-
 ProbabilityTable<AbstractTypeSystem::ExpressionKey>
 ExactIITypeSystem::getExpressionProbabilityTable(
-    const ExactIITypingContext &context) {
-  if (!context.spine || context.spine->remainingLatency != 0)
-    return {};
+    const ExactIITypingContext &context) const {
+  ProbabilityTable<ExpressionKey> table;
+  // Inside a recurrence, encourage array reads: on the spine they are the
+  // fine-grained one-cycle operator that lets an integer recurrence hit every
+  // II, and off it they are the encouraged leaf of the freely generated parts
+  // (which read no scalar variable at all).
+  if (!context.recurrenceVariable.empty())
+    table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
+  return table;
+}
 
-  return {{ast::Variable::Tag{}, RECURRENCE_VARIABLE_WEIGHT}};
+ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
+ExactIITypeSystem::getExistingScalarParameterProbabilityTable(
+    const ExactIITypingContext &context) const {
+  ProbabilityTable<ExistingScalarParameterKey> table;
+  // Outside of any loop (a top-level statement or the return value), strongly
+  // prefer reading the recurrence variables so their loops stay alive.
+  if (!context.inLoop)
+    for (const std::string &name : recurrenceVariables)
+      table[name] = USE_AFTER_LOOP_WEIGHT;
+  return table;
 }
