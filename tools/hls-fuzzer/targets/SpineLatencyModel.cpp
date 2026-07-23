@@ -2,6 +2,7 @@
 
 #include "dynamatic/Support/TimingModels.h"
 
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace dynamatic;
@@ -126,6 +127,35 @@ SpineLatencyModel::SpineLatencyModel(
 
     typeModel.selectLatency =
         lookupLatency(timingDB, "handshake.select", bitwidth, targetPeriodNs);
+
+    // Determine which latencies a chain of the modeled nodes adds up to
+    // exactly, and how many nodes the shortest such chain consists of. Only
+    // nodes that contribute latency are of interest here: a zero-latency node
+    // lengthens a chain without ever bringing it closer to its goal.
+    llvm::SmallSet<std::size_t, 8> latencies;
+    for (const std::optional<std::size_t> &latency : typeModel.binaryLatencies)
+      if (latency && *latency > 0)
+        latencies.insert(*latency);
+    if (typeModel.arrayReadLatency && *typeModel.arrayReadLatency > 0)
+      latencies.insert(*typeModel.arrayReadLatency);
+    if (typeModel.selectLatency && *typeModel.selectLatency > 0)
+      latencies.insert(*typeModel.selectLatency);
+
+    // The empty chain realizes a latency of zero.
+    typeModel.minNodeCounts[0] = 0;
+    for (std::size_t goal = 1; goal <= MAX_LATENCY; goal++)
+      for (std::size_t latency : latencies) {
+        if (latency > goal)
+          continue;
+
+        std::optional<std::size_t> rest =
+            typeModel.minNodeCounts[goal - latency];
+        if (!rest)
+          continue;
+
+        std::optional<std::size_t> &best = typeModel.minNodeCounts[goal];
+        best = std::min(best.value_or(*rest + 1), *rest + 1);
+      }
   }
 }
 
@@ -143,4 +173,16 @@ SpineLatencyModel::getArrayReadLatency(ast::PrimitiveType type) const {
 std::optional<std::size_t>
 SpineLatencyModel::getSelectLatency(ast::PrimitiveType type) const {
   return getTypeModel(type).selectLatency;
+}
+
+bool SpineLatencyModel::isRealizable(ast::PrimitiveType type,
+                                     std::size_t latency) const {
+  assert(latency <= MAX_LATENCY && "latency out of range of the model");
+  return getTypeModel(type).minNodeCounts[latency].has_value();
+}
+
+std::size_t SpineLatencyModel::getMinNodeCount(ast::PrimitiveType type,
+                                               std::size_t latency) const {
+  assert(isRealizable(type, latency) && "latency must be realizable");
+  return *getTypeModel(type).minNodeCounts[latency];
 }
