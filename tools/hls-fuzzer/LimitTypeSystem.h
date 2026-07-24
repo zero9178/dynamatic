@@ -17,6 +17,9 @@ struct DepthTypingContext {
   std::size_t expressionDepth{};
   /// The current number of statements in the program.
   std::size_t totalNumberOfStatements{};
+  /// The number of loops enclosing the node being generated (0 at the top
+  /// level). Bounded by 'maxLoopDepth' so loops cannot nest arbitrarily deep.
+  std::size_t loopDepth{};
 };
 
 class DepthTypeSystem : public TypeSystem<DepthTypingContext, DepthTypeSystem> {
@@ -35,9 +38,14 @@ class DepthTypeSystem : public TypeSystem<DepthTypingContext, DepthTypeSystem> {
 
 public:
   explicit DepthTypeSystem(std::size_t maxExpressionDepth,
-                           std::size_t maxTotalStatements)
+                           std::size_t maxTotalStatements,
+                           std::size_t maxLoopDepth)
       : maxExpressionDepth(maxExpressionDepth),
-        maxTotalStatements(maxTotalStatements) {}
+        maxTotalStatements(maxTotalStatements), maxLoopDepth(maxLoopDepth) {}
+
+  bool discardStructuredForStatement(const DepthTypingContext &context) const {
+    return context.loopDepth >= maxLoopDepth;
+  }
 
   bool discardBinaryExpression(ast::BinaryExpression::Op,
                                const DepthTypingContext &context) const {
@@ -187,8 +195,14 @@ public:
         /*end=*/copyFromInput<ast::StructuredForStatement>(),
         /*step=*/copyFromInput<ast::StructuredForStatement>(),
         /*statements=*/
-        incrementDepth<ast::StructuredForStatement,
-                       &DepthTypingContext::totalNumberOfStatements>(),
+        TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
+            [](DepthTypingContext context) {
+              // Entering the body descends one loop level and, like any
+              // statement, counts against the statement budget.
+              ++context.totalNumberOfStatements;
+              ++context.loopDepth;
+              return context;
+            }),
         /*output=*/
         copyToOutput<ast::StructuredForStatement,
                      ast::StructuredForStatement::BODY>(),
@@ -200,6 +214,7 @@ public:
 
   std::size_t maxExpressionDepth{};
   std::size_t maxTotalStatements{};
+  std::size_t maxLoopDepth{};
 };
 
 struct ParamTypingContext {
@@ -278,6 +293,11 @@ public:
     std::size_t maxScalarParam = 16;
     std::size_t maxArrayParam = 8;
     std::size_t maxParams = 256;
+    /// Maximum loop-nesting depth. Bounds how deeply 'for' loops may nest so
+    /// that innermost loops stay shallow enough to actually execute (a loop only
+    /// runs if all its enclosing loops do). Three keeps programs realistically
+    /// nested while remaining measurable.
+    std::size_t maxLoopDepth = 3;
   };
 
   LimitTypeSystem() : LimitTypeSystem(Options()) {}
@@ -285,7 +305,8 @@ public:
   explicit LimitTypeSystem(const Options &options)
       : ConjunctionTypeSystemBase(
             details::DepthTypeSystem(options.maxExpressionDepth,
-                                     options.maxTotalStatements),
+                                     options.maxTotalStatements,
+                                     options.maxLoopDepth),
             details::ParamTypeSystem(options.maxScalarParam,
                                      options.maxArrayParam,
                                      options.maxParams)) {}

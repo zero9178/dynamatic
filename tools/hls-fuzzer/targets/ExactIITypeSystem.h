@@ -17,13 +17,16 @@ struct ExactIITypingContext {
   /// True while generating any AST node within the body of a loop (of any
   /// nesting depth).
   bool inLoop = false;
-  /// True while generating any AST node within the body of a loop that was
-  /// chosen to be an innermost loop (see
-  /// 'getStructuredForStatementTransferFns'). Recurrences are only grown in
-  /// such loops, and such loops never contain a nested loop.
+  /// True while generating an AST node inside a loop body that is *innermost so
+  /// far*: entering a loop body sets it, and it is cleared for every statement
+  /// generated after the first nested loop in that body (see
+  /// 'getStructuredForStatementTransferFns' and 'getStatementListTransferFns').
+  /// Recurrences are grown only while it holds, so a loop carries recurrences up
+  /// until it first nests another loop and is plain straight-line code after.
   bool inInnermostLoop = false;
   /// True while generating the target (i.e., the left-hand side) of a scalar
-  /// assignment that is inside an innermost loop.
+  /// assignment for which a recurrence is grown (i.e. one in a loop that is
+  /// still innermost so far).
   bool isLoopAssignmentTarget = false;
   /// Name of the variable written by the innermost-loop scalar assignment whose
   /// right-hand side is currently being generated. Empty if no such right-hand
@@ -44,6 +47,10 @@ struct ExactIITypingContext {
   /// itself on the spine: the loaded value flows up as an operand of the
   /// recurrence, so the array's element type must match the recurrence's.
   bool spineLoadArray = false;
+  /// Set while selecting the array an array assignment writes to. This is what
+  /// keeps written arrays and spine-load arrays disjoint (see
+  /// 'discardExistingArrayParameter').
+  bool isArrayAssignmentTarget = false;
 };
 
 /// Type system whose goal is to give the innermost loops of a generated program
@@ -52,8 +59,8 @@ struct ExactIITypingContext {
 ///
 /// A loop's II is lower-bounded by its longest loop-carried dependency: an
 /// iteration that reads a variable written by a previous iteration cannot start
-/// before that value has been produced. This type system therefore turns every
-/// scalar assignment inside an innermost loop into a recurrence
+/// before that value has been produced. This type system therefore turns
+/// scalar assignments in innermost loops into a recurrence
 ///
 ///   x = <operators of total latency ~= II>(x)
 ///
@@ -62,6 +69,25 @@ struct ExactIITypingContext {
 /// still to be covered between an expression and that leaf; each operator on
 /// the spine subtracts its own latency (looked up in 'SpineLatencyModel') from
 /// it, and the leaf reading 'x' is what ends the spine.
+///
+/// The type system does *not* shape loop or statement structure: loops nest
+/// freely and any statement may appear anywhere, exactly as the unconstrained
+/// generator would produce. Which assignments become recurrences is decided
+/// dynamically instead. A loop body is treated as innermost -- so its scalar
+/// assignments become recurrences -- as long as no nested loop appears; a body's
+/// first nested loop makes it non-innermost and its other statements plain,
+/// unbiased straight-line code (the nested loop, innermost from its own start,
+/// carries the recurrences that matter). A loop with no nested loop at all
+/// therefore carries recurrences throughout, which is the only case the II
+/// statistic measures.
+///
+/// The generator emits a statement list bottom-up (its tail first; see
+/// 'getStatementListTransferFns'), so this bit ('inInnermostLoop') is threaded
+/// from the tail towards the head: in a body that does nest a loop, it is thus
+/// the statements *following* the last nested loop that keep their recurrences
+/// rather than those preceding the first. That asymmetry is immaterial -- such a
+/// loop is not innermost and is never measured -- and generating bottom-up is
+/// what lets the statement budget terminate the recursion.
 ///
 /// Unlike a previous incarnation this makes no attempt to hit the II *exactly*:
 /// there is no proof that a chain realizing the wanted latency exists, no
@@ -91,9 +117,6 @@ struct ExactIITypingContext {
 ///   writes to a *freshly created* variable, so no variable is written twice in
 ///   the same loop and 'x' is the newest variable when its right-hand side is
 ///   generated, ruling out any second recurrence through it.
-/// * No array is ever written, so a load and a store can never form a
-///   recurrence through memory and every load is served by a memory controller
-///   (whose latency the model describes) rather than an LSQ.
 /// * Innermost-loop variables would be dead after the loop (a kernel only
 ///   observes its return value) and their loops optimized away, so the
 ///   generator strongly biases the return value and the top-level statements
@@ -105,6 +128,15 @@ struct ExactIITypingContext {
 /// II of a loop that contains another loop is dominated by the inner loop's
 /// execution rather than by any of its own recurrences. The prescribed II is
 /// therefore only expected to be met by innermost loops.
+///
+/// Array assignments are moreover permitted (like every other statement), so an
+/// array that is both read and written is served by an LSQ rather than a memory
+/// controller, and a store/load pair in a loop can itself carry a recurrence
+/// through memory. A spine load's modeled latency assumes a memory controller
+/// (see 'SpineLatencyModel'), so either of these can raise a loop's II above the
+/// prescribed value. This trades exactness for exercising memory writes: the
+/// scalar spine still bounds the II from below, but a loop touching a written
+/// array will frequently overshoot it.
 class ExactIITypeSystem final
     : public TypeSystem<ExactIITypingContext, ExactIITypeSystem> {
 public:
@@ -156,23 +188,11 @@ public:
 
   bool discardArrayReadExpression(const ExactIITypingContext &context) const;
 
-  bool
-  discardStructuredForStatement(const ExactIITypingContext &context) const {
-    // Innermost loops must not contain a nested loop.
-    return context.inInnermostLoop;
-  }
-
-  bool
-  discardScalarAssignmentStatement(const ExactIITypingContext &context) const {
-    // Non-innermost loop bodies contain only nested loops; scalar assignments
-    // are generated at the top level and in innermost loops.
-    return context.inLoop && !context.inInnermostLoop;
-  }
-
-  static bool discardArrayAssignmentStatement(const ExactIITypingContext &) {
-    // No array is ever written (see the class comment).
-    return true;
-  }
+  // Note the absence of 'discardStructuredForStatement',
+  // 'discardScalarAssignmentStatement' and 'discardArrayAssignmentStatement':
+  // this type system no longer constrains loop or statement structure at all
+  // (see the class comment). Loops may nest freely and any statement may appear
+  // anywhere, exactly as the unconstrained generator would produce them.
 
   // Note that these two are not 'const' as their default implementations in the
   // base class are not either.
@@ -190,6 +210,62 @@ public:
   static bool discardFreshScalarParameter(const ExactIITypingContext &context) {
     return !context.recurrenceVariable.empty();
   }
+
+  /// Discards an existing array chosen either as the target of a spine load or
+  /// as the array an array assignment writes to. Enforces two things:
+  /// * A spine load must not use a one-element array: it carries the recurrence
+  ///   through the array's index, masked to the array's size, and a one-element
+  ///   array indexes as 'arr[x & 0] == arr[0]', a loop-invariant load that the
+  ///   frontend's LLVM optimizer hoists out of the loop. That severs the
+  ///   loop-carried dependency, so the loop's II collapses towards one. Two or
+  ///   more elements keep the load's address dependent on the recurrence.
+  /// * Spine-load arrays and written arrays are kept *disjoint*. An array that
+  ///   is both read and written is served by an LSQ rather than a memory
+  ///   controller, and the deep load-chain a spine builds overflows the LSQ's
+  ///   fixed depth (dynamatic then aborts while generating it). Writes to other
+  ///   arrays are still allowed (and do perturb the II, as intended); only the
+  ///   arrays a spine depends on are protected.
+  bool discardExistingArrayParameter(const ast::ArrayParameter &parameter,
+                                     const ExactIITypingContext &context) {
+    if (context.spineLoadArray &&
+        (parameter.getDimension() < 2 ||
+         writtenArrays.count(parameter.getName().str())))
+      return true;
+    if (context.isArrayAssignmentTarget &&
+        spineLoadArrays.count(parameter.getName().str()))
+      return true;
+    // Preserve the base class' element-type check (a spine load's array must
+    // have the recurrence's element type, see 'discardScalarType').
+    return Super::discardExistingArrayParameter(parameter, context);
+  }
+
+  /// Discards a freshly created array as the target of a spine load: a fresh
+  /// array's dimension is drawn at random and may be one, which would break the
+  /// recurrence (see 'discardExistingArrayParameter'). Forcing reuse of an
+  /// existing (necessarily >= 2-element, and not-written) array on the spine
+  /// sidesteps this, as the generator cannot constrain a fresh array's
+  /// dimension here. Fresh arrays remain available as array-write targets.
+  static bool discardFreshArrayParameter(const ExactIITypingContext &context) {
+    return context.spineLoadArray;
+  }
+
+  /// Records, once an array is picked as a spine load, that it must not later be
+  /// written (see 'discardExistingArrayParameter').
+  TransferFnArray<ast::ExistingArrayParameter>
+  getExistingArrayParameterTransferFns() override;
+
+  /// Marks the array subelement as an assignment target (so a spine-load array
+  /// is not chosen to be written) and records the written array (so a spine
+  /// does not later load from it).
+  TransferFnArray<ast::ArrayAssignmentStatement>
+  getArrayAssignmentStatementTransferFns() override;
+
+  /// Threads the "innermost" bit ('inInnermostLoop') along the statements of a
+  /// list. As the list is generated tail-first, the statements before the tail
+  /// inherit the bit from the tail's output, so a loop among them (which clears
+  /// it, see 'getStructuredForStatementTransferFns') makes every statement
+  /// generated after it -- i.e. every earlier one -- unbiased straight-line code.
+  TransferFnArray<ast::StatementList> getStatementListTransferFns() override;
 
   TransferFnArray<ast::StructuredForStatement>
   getStructuredForStatementTransferFns() override;
@@ -270,6 +346,13 @@ private:
   /// they are generated and read back by
   /// 'getExistingScalarParameterProbabilityTable' to keep them alive.
   std::set<std::string> recurrenceVariables;
+
+  /// Names of the arrays a spine loads from and of the arrays an array
+  /// assignment writes to. Kept disjoint so a spine never depends on an array
+  /// behind an LSQ (see 'discardExistingArrayParameter'); each is consulted when
+  /// picking the other's array and grown as they are generated.
+  std::set<std::string> spineLoadArrays;
+  std::set<std::string> writtenArrays;
 };
 
 } // namespace dynamatic::gen

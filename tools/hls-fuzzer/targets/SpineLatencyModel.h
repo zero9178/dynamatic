@@ -55,8 +55,10 @@ public:
   /// 'DynamaticTypeSystem').
   ///
   /// The latency assumes the load is served by a memory controller rather than
-  /// an LSQ, which holds as long as no array is ever written to (see
-  /// 'ExactIITypeSystem', which never generates a store).
+  /// an LSQ. 'ExactIITypeSystem' now permits array writes, so an array that is
+  /// both read and written is served by an LSQ instead, whose load latency this
+  /// under-approximates; the wanted II is correspondingly only approximate for
+  /// loops that touch written arrays.
   std::optional<std::size_t> getArrayReadLatency(ast::PrimitiveType type) const;
 
   /// Returns the latency of the select that a conditional expression lowers to,

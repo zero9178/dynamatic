@@ -168,10 +168,6 @@ bool ExactIITypeSystem::discardExistingScalarParameter(
 
 TransferFnArray<ast::StructuredForStatement>
 ExactIITypeSystem::getStructuredForStatementTransferFns() {
-  // Decide, per loop, whether it is an innermost loop. Most loops are, so nests
-  // stay shallow. An innermost loop carries recurrences and holds no nested
-  // loop; a non-innermost one holds only nested loops.
-  bool innermost = random.getInteger<unsigned>(0, 2) != 0;
   return {
       /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
       // The bounds are evaluated by the loop but are not part of its body: they
@@ -182,12 +178,56 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
       /*step=*/copyFromInput<ast::StructuredForStatement>(),
       /*body=*/
       TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-          [innermost](ExactIITypingContext context) {
+          [](ExactIITypingContext context) {
+            // A loop body starts out treated as innermost, so its assignments
+            // become recurrences until (and unless) it nests another loop.
             context.inLoop = true;
-            context.inInnermostLoop = innermost;
+            context.inInnermostLoop = true;
             return context;
           }),
-      /*output=*/copyInputToOutput<ast::StructuredForStatement>(),
+      /*output=*/
+      OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
+          [](const ast::StructuredForStatement &,
+             ExactIITypingContext context) {
+            // This loop is a nested loop in its enclosing body; from here on the
+            // enclosing loop is no longer innermost (see the class comment and
+            // 'getStatementListTransferFns', which carries this bit to the
+            // statements that follow).
+            context.inInnermostLoop = false;
+            return context;
+          }),
+  };
+}
+
+TransferFnArray<ast::StatementList>
+ExactIITypeSystem::getStatementListTransferFns() {
+  return {
+      // The list is left-recursive -- STATEMENT_LIST holds the earlier
+      // statements, STATEMENT the tail -- and the generator emits it bottom-up:
+      // the tail is generated first, then the statements before it. So the tail
+      // carries 'inInnermostLoop' straight from the list's input, while the
+      // earlier statements inherit it from the tail's *output* (a weak
+      // dependency, since the tail is generated first). A loop clears the bit on
+      // its way out (see 'getStructuredForStatementTransferFns'), so once one is
+      // reached going backwards every statement before it is generated as plain
+      // straight-line code. A loop with no nested loop therefore keeps
+      // recurrences throughout; one that nests a loop keeps them only in the run
+      // of statements that follow its last nested loop. The weak dependency
+      // matters for termination: a strong one would force the earlier statements
+      // to be generated before the tail, which breaks the bottom-up recursion
+      // the statement budget relies on (see 'LimitTypeSystem').
+      /*statement list=*/
+      TransferFn<ast::StatementList, INPUT_DEPENDENCY,
+                 weak(ast::StatementList::STATEMENT)>(
+          [](ExactIITypingContext context,
+             const ExactIITypingContext *tailOutput,
+             const std::optional<ast::Statement> &) {
+            if (tailOutput)
+              context.inInnermostLoop = tailOutput->inInnermostLoop;
+            return context;
+          }),
+      /*statement=*/copyFromInput<ast::StatementList>(),
+      /*output=*/copyInputToOutput<ast::StatementList>(),
   };
 }
 
@@ -349,6 +389,45 @@ ExactIITypeSystem::getArrayReadExpressionTransferFns() {
                 *latencies.getArrayReadLatency(*context.recurrenceType));
           }),
       /*output=*/copyInputToOutput<ast::ArrayReadExpression>(),
+  };
+}
+
+TransferFnArray<ast::ExistingArrayParameter>
+ExactIITypeSystem::getExistingArrayParameterTransferFns() {
+  return {
+      /*output=*/
+      OutputTransferFn<ast::ExistingArrayParameter, INPUT_DEPENDENCY>(
+          [this](const ast::ExistingArrayParameter &node,
+                 ExactIITypingContext context) {
+            // Record an array a spine loads from so it is never written later
+            // (see 'discardExistingArrayParameter').
+            if (context.spineLoadArray)
+              spineLoadArrays.insert(node.getName().str());
+            return context;
+          }),
+  };
+}
+
+TransferFnArray<ast::ArrayAssignmentStatement>
+ExactIITypeSystem::getArrayAssignmentStatementTransferFns() {
+  return {
+      /*array parameter=*/
+      TransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
+          [](ExactIITypingContext context) {
+            // The array being selected is a write target: keep it off any spine.
+            context.isArrayAssignmentTarget = true;
+            return context;
+          }),
+      /*index=*/ copyFromInput<ast::ArrayAssignmentStatement>(),
+      /*value=*/ copyFromInput<ast::ArrayAssignmentStatement>(),
+      /*output=*/
+      OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
+          [this](const ast::ArrayAssignmentStatement &node,
+                 ExactIITypingContext context) {
+            // Record the written array so no spine loads from it later.
+            writtenArrays.insert(node.getArrayParameter().str());
+            return context;
+          }),
   };
 }
 
