@@ -165,25 +165,21 @@ public:
 
   TransferFnArray<ast::StatementList> getStatementListTransferFns() override {
     return {
-        /*statement list=*/copyFirstOf<ast::StatementList,
-                                       weak(ast::StatementList::STATEMENT),
-                                       INPUT_DEPENDENCY>(),
-        /*statement=*/
-        copyFirstOf<ast::StatementList,
-                    weak(ast::StatementList::STATEMENT_LIST),
-                    INPUT_DEPENDENCY>(),
+        // The list is right recursive: STATEMENT is the head, STATEMENT_LIST the
+        // rest. The head is generated from the list's input context, and the
+        // rest strongly depends on it so that the head -- which counts against
+        // the statement budget in its output context -- is always generated
+        // first. That ordering is what makes the recursion terminate: the rest
+        // sees the head's (incremented) statement count, so
+        // 'discardStatementList' eventually fires as the budget runs out.
+        /*statement=*/copyFromInput<ast::StatementList>(),
+        /*statement list=*/
+        copyFrom<ast::StatementList, ast::StatementList::STATEMENT>(),
+        // The rest of the list is generated after the head, so its output
+        // context already accounts for every statement in the list; propagate it
+        // unchanged as the list's output.
         /*output=*/
-        OutputTransferFn<ast::StatementList, ast::StatementList::STATEMENT,
-                         ast::StatementList::STATEMENT_LIST>(
-            [](const auto &, DepthTypingContext statement,
-               const DepthTypingContext &statementList) {
-              // Regardless of which of the two was generated first, we can
-              // extract the total number of statements by taking their maximum.
-              statement.totalNumberOfStatements =
-                  std::max(statement.totalNumberOfStatements,
-                           statementList.totalNumberOfStatements);
-              return statement;
-            }),
+        copyToOutput<ast::StatementList, ast::StatementList::STATEMENT_LIST>(),
     };
   }
 

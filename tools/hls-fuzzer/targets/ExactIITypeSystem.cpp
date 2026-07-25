@@ -183,6 +183,14 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
             // become recurrences until (and unless) it nests another loop.
             context.inLoop = true;
             context.inInnermostLoop = true;
+            // Open a fresh read/write scope for this loop, so its reads and
+            // writes are kept disjoint only among themselves (see
+            // 'discardExistingArrayParameter'). A nested loop opens its own
+            // (empty) scope; the enclosing scope is restored on the way out
+            // because the loop's output context is derived from its (pre-body)
+            // input (see the output transfer function below).
+            context.loopReadArrays.clear();
+            context.loopWrittenArrays.clear();
             return context;
           }),
       /*output=*/
@@ -202,31 +210,34 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
 TransferFnArray<ast::StatementList>
 ExactIITypeSystem::getStatementListTransferFns() {
   return {
-      // The list is left-recursive -- STATEMENT_LIST holds the earlier
-      // statements, STATEMENT the tail -- and the generator emits it bottom-up:
-      // the tail is generated first, then the statements before it. So the tail
-      // carries 'inInnermostLoop' straight from the list's input, while the
-      // earlier statements inherit it from the tail's *output* (a weak
-      // dependency, since the tail is generated first). A loop clears the bit on
-      // its way out (see 'getStructuredForStatementTransferFns'), so once one is
-      // reached going backwards every statement before it is generated as plain
-      // straight-line code. A loop with no nested loop therefore keeps
+      // The list is right-recursive -- STATEMENT holds the head statement,
+      // STATEMENT_LIST the rest -- and the generator emits it top-down: the head
+      // is generated first, then the statements after it. So the head carries
+      // 'inInnermostLoop' straight from the list's input, while the following
+      // statements inherit it from the head's *output* (a strong dependency,
+      // which is also what forces the head to be generated first). A loop clears
+      // the bit on its way out (see 'getStructuredForStatementTransferFns'), so
+      // once one is reached going forwards every statement after it is generated
+      // as plain straight-line code. A loop with no nested loop therefore keeps
       // recurrences throughout; one that nests a loop keeps them only in the run
-      // of statements that follow its last nested loop. The weak dependency
-      // matters for termination: a strong one would force the earlier statements
-      // to be generated before the tail, which breaks the bottom-up recursion
-      // the statement budget relies on (see 'LimitTypeSystem').
+      // of statements that precede its first nested loop. Generating the head
+      // first is also what lets the top-down recursion terminate, as the
+      // statement budget is only spent by generating the head (see
+      // 'LimitTypeSystem').
+      /*statement=*/copyFromInput<ast::StatementList>(),
       /*statement list=*/
       TransferFn<ast::StatementList, INPUT_DEPENDENCY,
-                 weak(ast::StatementList::STATEMENT)>(
+                 ast::StatementList::STATEMENT>(
           [](ExactIITypingContext context,
-             const ExactIITypingContext *tailOutput,
-             const std::optional<ast::Statement> &) {
-            if (tailOutput)
-              context.inInnermostLoop = tailOutput->inInnermostLoop;
+             const ExactIITypingContext &headOutput, const ast::Statement &) {
+            context.inInnermostLoop = headOutput.inInnermostLoop;
+            // The statements after the head inherit the arrays it read and wrote,
+            // so the per-loop read/write disjointness sees every earlier
+            // statement's memory accesses (see 'discardExistingArrayParameter').
+            context.loopReadArrays = headOutput.loopReadArrays;
+            context.loopWrittenArrays = headOutput.loopWrittenArrays;
             return context;
           }),
-      /*statement=*/copyFromInput<ast::StatementList>(),
       /*output=*/copyInputToOutput<ast::StatementList>(),
   };
 }
@@ -260,14 +271,20 @@ ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
             return context;
           }),
       /*output=*/
-      OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
+      OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY,
+                       ast::ScalarAssignmentStatement::VALUE>(
           [this](const ast::ScalarAssignmentStatement &node,
-                 ExactIITypingContext context) {
+                 ExactIITypingContext input,
+                 const ExactIITypingContext &valueCtx) {
             // Record the recurrence variable so it can be kept alive after the
             // loop (see 'getExistingScalarParameterProbabilityTable').
-            if (context.inInnermostLoop)
+            if (input.inInnermostLoop)
               recurrenceVariables.insert(node.getVariable().str());
-            return context;
+            // Bubble the arrays read in the value up out of the statement, so
+            // the statements after it see them (see
+            // 'getStatementListTransferFns' and 'discardExistingArrayParameter').
+            mergeLoopUses(input, valueCtx);
+            return input;
           }),
   };
 }
@@ -295,7 +312,9 @@ ExactIITypeSystem::getBinaryExpressionTransferFns(
   return {
       /*lhs=*/operandTransferFn(spineIntoLhs),
       /*rhs=*/operandTransferFn(!spineIntoLhs),
-      /*output=*/copyInputToOutput<ast::BinaryExpression>(),
+      /*output=*/
+      mergeUsesOutput<ast::BinaryExpression, ast::BinaryExpression::LHS,
+                      ast::BinaryExpression::RHS>(),
   };
 }
 
@@ -310,7 +329,7 @@ ExactIITypeSystem::getUnaryExpressionTransferFns(ast::UnaryExpression::Op op) {
             return descend(std::move(context), /*carriesSpine=*/false,
                            /*latency=*/0);
           }),
-      /*output=*/copyInputToOutput<ast::UnaryExpression>(),
+      /*output=*/mergeUsesOutput<ast::UnaryExpression, /*operand=*/0>(),
   };
 }
 
@@ -326,7 +345,8 @@ ExactIITypeSystem::getCastExpressionTransferFns() {
             return descend(std::move(context), /*carriesSpine=*/false,
                            /*latency=*/0);
           }),
-      /*output=*/copyInputToOutput<ast::CastExpression>(),
+      /*output=*/
+      mergeUsesOutput<ast::CastExpression, ast::CastExpression::OPERAND>(),
   };
 }
 
@@ -356,7 +376,11 @@ ExactIITypeSystem::getConditionalExpressionTransferFns() {
           }),
       /*true value=*/valueTransferFn(spineIntoTrueVal),
       /*false value=*/valueTransferFn(!spineIntoTrueVal),
-      /*output=*/copyInputToOutput<ast::ConditionalExpression>(),
+      /*output=*/
+      mergeUsesOutput<ast::ConditionalExpression,
+                      ast::ConditionalExpression::CONDITION,
+                      ast::ConditionalExpression::TRUE_VAL,
+                      ast::ConditionalExpression::FALSE_VAL>(),
   };
 }
 
@@ -388,7 +412,12 @@ ExactIITypeSystem::getArrayReadExpressionTransferFns() {
                 std::move(context), /*carriesSpine=*/true,
                 *latencies.getArrayReadLatency(*context.recurrenceType));
           }),
-      /*output=*/copyInputToOutput<ast::ArrayReadExpression>(),
+      // Bubble the array read (recorded on the array parameter's output) up out
+      // of the read expression, together with any reads in the index.
+      /*output=*/
+      mergeUsesOutput<ast::ArrayReadExpression,
+                      ast::ArrayReadExpression::ARRAY_PARAMETER,
+                      ast::ArrayReadExpression::INDEX>(),
   };
 }
 
@@ -399,10 +428,23 @@ ExactIITypeSystem::getExistingArrayParameterTransferFns() {
       OutputTransferFn<ast::ExistingArrayParameter, INPUT_DEPENDENCY>(
           [this](const ast::ExistingArrayParameter &node,
                  ExactIITypingContext context) {
+            std::string name = node.getName().str();
             // Record an array a spine loads from so it is never written later
             // (see 'discardExistingArrayParameter').
             if (context.spineLoadArray)
-              spineLoadArrays.insert(node.getName().str());
+              spineLoadArrays.insert(name);
+            // Record the array as read or written in the current loop, into the
+            // (context-carried) per-loop sets. Doing it here -- the moment the
+            // array is chosen -- puts the write into the array-parameter's own
+            // output context, which the index and value of an array assignment
+            // depend on (see 'getArrayAssignmentStatementTransferFns'), so a
+            // read and write of the same array within one statement is caught.
+            if (context.inInnermostLoop) {
+              if (context.isArrayAssignmentTarget)
+                context.loopWrittenArrays.insert(std::move(name));
+              else
+                context.loopReadArrays.insert(std::move(name));
+            }
             return context;
           }),
   };
@@ -418,15 +460,32 @@ ExactIITypeSystem::getArrayAssignmentStatementTransferFns() {
             context.isArrayAssignmentTarget = true;
             return context;
           }),
-      /*index=*/ copyFromInput<ast::ArrayAssignmentStatement>(),
-      /*value=*/ copyFromInput<ast::ArrayAssignmentStatement>(),
+      // The index and value depend on the array parameter (generated first) so
+      // that they learn which array this statement writes and refuse to read it
+      // (see 'discardExistingArrayParameter'); the flags otherwise come from the
+      // statement's own input context, not the array parameter's (which carries
+      // 'isArrayAssignmentTarget').
+      /*index=*/ learnTargetWrite(),
+      /*value=*/ learnTargetWrite(),
       /*output=*/
-      OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
+      OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY,
+                       ast::ArrayAssignmentStatement::ARRAY,
+                       ast::ArrayAssignmentStatement::INDEX,
+                       ast::ArrayAssignmentStatement::VALUE>(
           [this](const ast::ArrayAssignmentStatement &node,
-                 ExactIITypingContext context) {
-            // Record the written array so no spine loads from it later.
+                 ExactIITypingContext input,
+                 const ExactIITypingContext &arrayCtx,
+                 const ExactIITypingContext &indexCtx,
+                 const ExactIITypingContext &valueCtx) {
+            // Record the written array function-wide, so no spine ever loads
+            // from it (a spine load must stay on a memory controller).
             writtenArrays.insert(node.getArrayParameter().str());
-            return context;
+            // Bubble the write (on the array parameter's output) and the reads
+            // in the index and value up out of the statement.
+            mergeLoopUses(input, arrayCtx);
+            mergeLoopUses(input, indexCtx);
+            mergeLoopUses(input, valueCtx);
+            return input;
           }),
   };
 }

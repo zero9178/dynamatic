@@ -55,10 +55,12 @@ public:
   /// 'DynamaticTypeSystem').
   ///
   /// The latency assumes the load is served by a memory controller rather than
-  /// an LSQ. 'ExactIITypeSystem' now permits array writes, so an array that is
-  /// both read and written is served by an LSQ instead, whose load latency this
-  /// under-approximates; the wanted II is correspondingly only approximate for
-  /// loops that touch written arrays.
+  /// an LSQ, which is how 'ExactIITypeSystem' arranges things: it keeps a spine
+  /// load's array off the write targets of the *entire* program, so that array
+  /// is never both read and written and thus never served by an LSQ (whose load
+  /// latency is larger, see the '+3' compensation in
+  /// 'TimingDatabase::getLatency'). Note that this is stricter than the per-loop
+  /// read/write disjointness the type system applies to arrays in general.
   std::optional<std::size_t> getArrayReadLatency(ast::PrimitiveType type) const;
 
   /// Returns the latency of the select that a conditional expression lowers to,
