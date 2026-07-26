@@ -2,15 +2,44 @@
 
 using namespace dynamatic;
 using namespace dynamatic::gen;
+using namespace dynamatic::gen::detail;
 
-ExactIITypeSystem::ExactIITypeSystem(Randomly &random,
-                                     const SpineLatencyModel &latencies,
-                                     std::size_t targetII,
-                                     std::size_t maxOffSpineDepth)
+namespace {
+
+/// The memory type system as it is conjoined into 'ExactIITypeSystem', i.e.
+/// wrapped so it can be switched on and off, and its typing context.
+using LoopMemory = OptionalTypeSystem<LoopMemoryTypeSystem>;
+using LoopMemoryContext = LoopMemory::Context;
+
+template <std::size_t... deps>
+using ListTransferFn =
+    TransferFn<LoopMemoryContext, ast::StatementList, deps...>;
+
+using ListOutputTransferFn =
+    OutputTransferFn<LoopMemoryContext, ast::StatementList, INPUT_DEPENDENCY,
+                     ast::StatementList::STATEMENT>;
+
+/// Returns 'context' with the arrays the head statement of a list accessed
+/// merged in, so that everything generated after the head sees them. Both
+/// contexts may be disabled, in which case there is nothing to merge.
+LoopMemoryContext mergeHead(LoopMemoryContext context,
+                            const LoopMemoryContext &head) {
+  if (!context || !head)
+    return context;
+
+  return context->merge(*head);
+}
+
+} // namespace
+
+SpineTypeSystem::SpineTypeSystem(Randomly &random,
+                                 const SpineLatencyModel &latencies,
+                                 std::size_t targetII,
+                                 std::size_t maxOffSpineDepth)
     : random(random), latencies(latencies), targetII(targetII),
       maxOffSpineDepth(maxOffSpineDepth) {}
 
-bool ExactIITypeSystem::canStartSpine(ast::PrimitiveType type) const {
+bool SpineTypeSystem::canStartSpine(ast::PrimitiveType type) const {
   auto fits = [&](std::optional<std::size_t> latency) {
     return latency && *latency > 0 && *latency <= targetII;
   };
@@ -22,9 +51,9 @@ bool ExactIITypeSystem::canStartSpine(ast::PrimitiveType type) const {
          fits(latencies.getSelectLatency(type));
 }
 
-ExactIITypingContext ExactIITypeSystem::descend(ExactIITypingContext context,
-                                                bool carriesSpine,
-                                                std::size_t latency) {
+SpineTypingContext SpineTypeSystem::descend(SpineTypingContext context,
+                                            bool carriesSpine,
+                                            std::size_t latency) {
   if (!context.remainingLatency) {
     context.offSpineDepth++;
     return context;
@@ -46,9 +75,9 @@ ExactIITypingContext ExactIITypeSystem::descend(ExactIITypingContext context,
   return context;
 }
 
-bool ExactIITypeSystem::discardScalarType(
+bool SpineTypeSystem::discardScalarType(
     const ast::ScalarType &scalarType,
-    const ExactIITypingContext &context) const {
+    const SpineTypingContext &context) const {
   const auto *primitive = llvm::dyn_cast<ast::PrimitiveType>(scalarType);
   if (!primitive)
     return false;
@@ -81,9 +110,9 @@ bool ExactIITypeSystem::discardScalarType(
          primitive->getType() != context.recurrenceType->getType();
 }
 
-bool ExactIITypeSystem::discardReturnType(
+bool SpineTypeSystem::discardReturnType(
     const ast::ReturnType &returnType,
-    const ExactIITypingContext &context) const {
+    const SpineTypingContext &context) const {
   return llvm::TypeSwitch<ast::ReturnType, bool>(returnType)
       // Force a scalar return: a 'void' kernel observes nothing, so all its
       // recurrences (and their loops) would be optimized away.
@@ -93,8 +122,8 @@ bool ExactIITypeSystem::discardReturnType(
       });
 }
 
-bool ExactIITypeSystem::discardBinaryExpression(
-    ast::BinaryExpression::Op op, const ExactIITypingContext &context) const {
+bool SpineTypeSystem::discardBinaryExpression(
+    ast::BinaryExpression::Op op, const SpineTypingContext &context) const {
   if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
@@ -103,8 +132,8 @@ bool ExactIITypeSystem::discardBinaryExpression(
   return !latency || !canContinueSpine(context, *latency);
 }
 
-bool ExactIITypeSystem::discardConditionalExpression(
-    const ExactIITypingContext &context) const {
+bool SpineTypeSystem::discardConditionalExpression(
+    const SpineTypingContext &context) const {
   if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
@@ -116,8 +145,8 @@ bool ExactIITypeSystem::discardConditionalExpression(
   return !latency || !canContinueSpine(context, *latency);
 }
 
-bool ExactIITypeSystem::discardArrayReadExpression(
-    const ExactIITypingContext &context) const {
+bool SpineTypeSystem::discardArrayReadExpression(
+    const SpineTypingContext &context) const {
   if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
@@ -129,8 +158,8 @@ bool ExactIITypeSystem::discardArrayReadExpression(
 }
 
 std::optional<ast::Constant>
-ExactIITypeSystem::discardConstant(const ast::Constant &constant,
-                                   const ExactIITypingContext &context) {
+SpineTypeSystem::discardConstant(const ast::Constant &constant,
+                                 const SpineTypingContext &context) {
   // A spine must terminate in a read of the recurrence variable, never in a
   // constant.
   if (context.remainingLatency)
@@ -139,9 +168,8 @@ ExactIITypeSystem::discardConstant(const ast::Constant &constant,
   return Super::discardConstant(constant, context);
 }
 
-bool ExactIITypeSystem::discardExistingScalarParameter(
-    const ast::ScalarParameter &parameter,
-    const ExactIITypingContext &context) {
+bool SpineTypeSystem::discardExistingScalarParameter(
+    const ast::ScalarParameter &parameter, const SpineTypingContext &context) {
   // Every innermost-loop assignment writes to a freshly created variable, so no
   // variable is written twice in one loop and the recurrence variable is the
   // newest one when its right-hand side is generated.
@@ -167,7 +195,7 @@ bool ExactIITypeSystem::discardExistingScalarParameter(
 }
 
 TransferFnArray<ast::StructuredForStatement>
-ExactIITypeSystem::getStructuredForStatementTransferFns() {
+SpineTypeSystem::getStructuredForStatementTransferFns() {
   return {
       /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
       // The bounds are evaluated by the loop but are not part of its body: they
@@ -178,25 +206,16 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
       /*step=*/copyFromInput<ast::StructuredForStatement>(),
       /*body=*/
       TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             // A loop body starts out treated as innermost, so its assignments
             // become recurrences until (and unless) it nests another loop.
             context.inLoop = true;
             context.inInnermostLoop = true;
-            // Open a fresh read/write scope for this loop, so its reads and
-            // writes are kept disjoint only among themselves (see
-            // 'discardExistingArrayParameter'). A nested loop opens its own
-            // (empty) scope; the enclosing scope is restored on the way out
-            // because the loop's output context is derived from its (pre-body)
-            // input (see the output transfer function below).
-            context.loopReadArrays.clear();
-            context.loopWrittenArrays.clear();
             return context;
           }),
       /*output=*/
       OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-          [](const ast::StructuredForStatement &,
-             ExactIITypingContext context) {
+          [](const ast::StructuredForStatement &, SpineTypingContext context) {
             // This loop is a nested loop in its enclosing body; from here on the
             // enclosing loop is no longer innermost (see the class comment and
             // 'getStatementListTransferFns', which carries this bit to the
@@ -208,7 +227,7 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
 }
 
 TransferFnArray<ast::StatementList>
-ExactIITypeSystem::getStatementListTransferFns() {
+SpineTypeSystem::getStatementListTransferFns() {
   return {
       // The list is right-recursive -- STATEMENT holds the head statement,
       // STATEMENT_LIST the rest -- and the generator emits it top-down: the head
@@ -228,14 +247,9 @@ ExactIITypeSystem::getStatementListTransferFns() {
       /*statement list=*/
       TransferFn<ast::StatementList, INPUT_DEPENDENCY,
                  ast::StatementList::STATEMENT>(
-          [](ExactIITypingContext context,
-             const ExactIITypingContext &headOutput, const ast::Statement &) {
+          [](SpineTypingContext context, const SpineTypingContext &headOutput,
+             const ast::Statement &) {
             context.inInnermostLoop = headOutput.inInnermostLoop;
-            // The statements after the head inherit the arrays it read and wrote,
-            // so the per-loop read/write disjointness sees every earlier
-            // statement's memory accesses (see 'discardExistingArrayParameter').
-            context.loopReadArrays = headOutput.loopReadArrays;
-            context.loopWrittenArrays = headOutput.loopWrittenArrays;
             return context;
           }),
       /*output=*/copyInputToOutput<ast::StatementList>(),
@@ -243,19 +257,19 @@ ExactIITypeSystem::getStatementListTransferFns() {
 }
 
 TransferFnArray<ast::ScalarAssignmentStatement>
-ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
+SpineTypeSystem::getScalarAssignmentStatementTransferFns() {
   return {
       /*target=*/
       TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             context.isLoopAssignmentTarget = context.inInnermostLoop;
             return context;
           }),
       /*value=*/
       TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY,
                  ast::ScalarAssignmentStatement::TARGET>(
-          [targetII = targetII](ExactIITypingContext context,
-                                const ExactIITypingContext &,
+          [targetII = targetII](SpineTypingContext context,
+                                const SpineTypingContext &,
                                 const ast::ScalarParameter &target) {
             // Note that depending on the target forces it to be generated
             // before the value, which is what makes its name and type available
@@ -271,34 +285,27 @@ ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
             return context;
           }),
       /*output=*/
-      OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY,
-                       ast::ScalarAssignmentStatement::VALUE>(
+      OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
           [this](const ast::ScalarAssignmentStatement &node,
-                 ExactIITypingContext input,
-                 const ExactIITypingContext &valueCtx) {
+                 SpineTypingContext context) {
             // Record the recurrence variable so it can be kept alive after the
             // loop (see 'getExistingScalarParameterProbabilityTable').
-            if (input.inInnermostLoop)
+            if (context.inInnermostLoop)
               recurrenceVariables.insert(node.getVariable().str());
-            // Bubble the arrays read in the value up out of the statement, so
-            // the statements after it see them (see
-            // 'getStatementListTransferFns' and 'discardExistingArrayParameter').
-            mergeLoopUses(input, valueCtx);
-            return input;
+            return context;
           }),
   };
 }
 
 TransferFnArray<ast::BinaryExpression>
-ExactIITypeSystem::getBinaryExpressionTransferFns(
-    ast::BinaryExpression::Op op) {
+SpineTypeSystem::getBinaryExpressionTransferFns(ast::BinaryExpression::Op op) {
   // Which of the two operands a spine continues into is drawn once per binary
   // expression, as the transfer functions of both operands must agree on it.
   bool spineIntoLhs = random.getBool();
 
   auto operandTransferFn = [&](bool carriesSpine) {
     return TransferFn<ast::BinaryExpression, INPUT_DEPENDENCY>(
-        [this, op, carriesSpine](ExactIITypingContext context) {
+        [this, op, carriesSpine](SpineTypingContext context) {
           std::size_t latency = 0;
           if (context.remainingLatency)
             // The operator is known to be modeled: an expression on a spine is
@@ -312,53 +319,50 @@ ExactIITypeSystem::getBinaryExpressionTransferFns(
   return {
       /*lhs=*/operandTransferFn(spineIntoLhs),
       /*rhs=*/operandTransferFn(!spineIntoLhs),
-      /*output=*/
-      mergeUsesOutput<ast::BinaryExpression, ast::BinaryExpression::LHS,
-                      ast::BinaryExpression::RHS>(),
+      /*output=*/copyInputToOutput<ast::BinaryExpression>(),
   };
 }
 
 TransferFnArray<ast::UnaryExpression>
-ExactIITypeSystem::getUnaryExpressionTransferFns(ast::UnaryExpression::Op op) {
+SpineTypeSystem::getUnaryExpressionTransferFns(ast::UnaryExpression::Op op) {
   return {
       // Unary expressions never carry a spine (see 'discardUnaryExpression'),
       // so the operand is always the root of a freely generated expression.
       /*operand=*/
       TransferFn<ast::UnaryExpression, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             return descend(std::move(context), /*carriesSpine=*/false,
                            /*latency=*/0);
           }),
-      /*output=*/mergeUsesOutput<ast::UnaryExpression, /*operand=*/0>(),
+      /*output=*/copyInputToOutput<ast::UnaryExpression>(),
   };
 }
 
 TransferFnArray<ast::CastExpression>
-ExactIITypeSystem::getCastExpressionTransferFns() {
+SpineTypeSystem::getCastExpressionTransferFns() {
   return {
       /*target type=*/copyFromInput<ast::CastExpression>(),
       // Cast expressions never carry a spine (see 'discardCastExpression'), so
       // the operand is always the root of a freely generated expression.
       /*operand=*/
       TransferFn<ast::CastExpression, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             return descend(std::move(context), /*carriesSpine=*/false,
                            /*latency=*/0);
           }),
-      /*output=*/
-      mergeUsesOutput<ast::CastExpression, ast::CastExpression::OPERAND>(),
+      /*output=*/copyInputToOutput<ast::CastExpression>(),
   };
 }
 
 TransferFnArray<ast::ConditionalExpression>
-ExactIITypeSystem::getConditionalExpressionTransferFns() {
+SpineTypeSystem::getConditionalExpressionTransferFns() {
   // Which of the two values a spine continues into is drawn once per
   // conditional expression, as the transfer functions of both must agree on it.
   bool spineIntoTrueVal = random.getBool();
 
   auto valueTransferFn = [&](bool carriesSpine) {
     return TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
-        [this, carriesSpine](ExactIITypingContext context) {
+        [this, carriesSpine](SpineTypingContext context) {
           std::size_t latency = 0;
           if (context.remainingLatency)
             latency = *latencies.getSelectLatency(*context.recurrenceType);
@@ -370,26 +374,22 @@ ExactIITypeSystem::getConditionalExpressionTransferFns() {
   return {
       /*condition=*/
       TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             return descend(std::move(context), /*carriesSpine=*/false,
                            /*latency=*/0);
           }),
       /*true value=*/valueTransferFn(spineIntoTrueVal),
       /*false value=*/valueTransferFn(!spineIntoTrueVal),
-      /*output=*/
-      mergeUsesOutput<ast::ConditionalExpression,
-                      ast::ConditionalExpression::CONDITION,
-                      ast::ConditionalExpression::TRUE_VAL,
-                      ast::ConditionalExpression::FALSE_VAL>(),
+      /*output=*/copyInputToOutput<ast::ConditionalExpression>(),
   };
 }
 
 TransferFnArray<ast::ArrayReadExpression>
-ExactIITypeSystem::getArrayReadExpressionTransferFns() {
+SpineTypeSystem::getArrayReadExpressionTransferFns() {
   return {
       /*array parameter=*/
       TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             // The array itself hangs off the spine. If the read is on the spine
             // (its index carries it) the loaded value flows up the spine, so
             // its element type must match the recurrence's.
@@ -401,7 +401,7 @@ ExactIITypeSystem::getArrayReadExpressionTransferFns() {
           }),
       /*index=*/
       TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
-          [this](ExactIITypingContext context) {
+          [this](SpineTypingContext context) {
             if (!context.remainingLatency)
               return descend(std::move(context), /*carriesSpine=*/false,
                              /*latency=*/0);
@@ -412,87 +412,56 @@ ExactIITypeSystem::getArrayReadExpressionTransferFns() {
                 std::move(context), /*carriesSpine=*/true,
                 *latencies.getArrayReadLatency(*context.recurrenceType));
           }),
-      // Bubble the array read (recorded on the array parameter's output) up out
-      // of the read expression, together with any reads in the index.
-      /*output=*/
-      mergeUsesOutput<ast::ArrayReadExpression,
-                      ast::ArrayReadExpression::ARRAY_PARAMETER,
-                      ast::ArrayReadExpression::INDEX>(),
+      /*output=*/copyInputToOutput<ast::ArrayReadExpression>(),
   };
 }
 
 TransferFnArray<ast::ExistingArrayParameter>
-ExactIITypeSystem::getExistingArrayParameterTransferFns() {
+SpineTypeSystem::getExistingArrayParameterTransferFns() {
   return {
       /*output=*/
       OutputTransferFn<ast::ExistingArrayParameter, INPUT_DEPENDENCY>(
           [this](const ast::ExistingArrayParameter &node,
-                 ExactIITypingContext context) {
-            std::string name = node.getName().str();
+                 SpineTypingContext context) {
             // Record an array a spine loads from so it is never written later
             // (see 'discardExistingArrayParameter').
             if (context.spineLoadArray)
-              spineLoadArrays.insert(name);
-            // Record the array as read or written in the current loop, into the
-            // (context-carried) per-loop sets. Doing it here -- the moment the
-            // array is chosen -- puts the write into the array-parameter's own
-            // output context, which the index and value of an array assignment
-            // depend on (see 'getArrayAssignmentStatementTransferFns'), so a
-            // read and write of the same array within one statement is caught.
-            if (context.inInnermostLoop) {
-              if (context.isArrayAssignmentTarget)
-                context.loopWrittenArrays.insert(std::move(name));
-              else
-                context.loopReadArrays.insert(std::move(name));
-            }
+              spineLoadArrays.insert(node.getName().str());
             return context;
           }),
   };
 }
 
 TransferFnArray<ast::ArrayAssignmentStatement>
-ExactIITypeSystem::getArrayAssignmentStatementTransferFns() {
+SpineTypeSystem::getArrayAssignmentStatementTransferFns() {
   return {
       /*array parameter=*/
       TransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
-          [](ExactIITypingContext context) {
+          [](SpineTypingContext context) {
             // The array being selected is a write target: keep it off any spine.
             context.isArrayAssignmentTarget = true;
             return context;
           }),
-      // The index and value depend on the array parameter (generated first) so
-      // that they learn which array this statement writes and refuse to read it
-      // (see 'discardExistingArrayParameter'); the flags otherwise come from the
-      // statement's own input context, not the array parameter's (which carries
+      // The flags of the index and the value come from the statement's own
+      // input context, not the array parameter's (which carries
       // 'isArrayAssignmentTarget').
-      /*index=*/ learnTargetWrite(),
-      /*value=*/ learnTargetWrite(),
+      /*index=*/copyFromInput<ast::ArrayAssignmentStatement>(),
+      /*value=*/copyFromInput<ast::ArrayAssignmentStatement>(),
       /*output=*/
-      OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY,
-                       ast::ArrayAssignmentStatement::ARRAY,
-                       ast::ArrayAssignmentStatement::INDEX,
-                       ast::ArrayAssignmentStatement::VALUE>(
+      OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
           [this](const ast::ArrayAssignmentStatement &node,
-                 ExactIITypingContext input,
-                 const ExactIITypingContext &arrayCtx,
-                 const ExactIITypingContext &indexCtx,
-                 const ExactIITypingContext &valueCtx) {
+                 SpineTypingContext context) {
             // Record the written array function-wide, so no spine ever loads
             // from it (a spine load must stay on a memory controller).
             writtenArrays.insert(node.getArrayParameter().str());
-            // Bubble the write (on the array parameter's output) and the reads
-            // in the index and value up out of the statement.
-            mergeLoopUses(input, arrayCtx);
-            mergeLoopUses(input, indexCtx);
-            mergeLoopUses(input, valueCtx);
-            return input;
+            return context;
           }),
   };
 }
 
 ProbabilityTable<AbstractTypeSystem::ExpressionKey>
-ExactIITypeSystem::getExpressionProbabilityTable(
-    const ExactIITypingContext &context) const {
+SpineTypeSystem::getExpressionProbabilityTable(
+    const SpineTypingContext &context) const {
   ProbabilityTable<ExpressionKey> table;
   // Inside a recurrence, encourage array reads: on the spine they are the
   // fine-grained one-cycle operator that lets an integer recurrence hit every
@@ -504,8 +473,8 @@ ExactIITypeSystem::getExpressionProbabilityTable(
 }
 
 ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
-ExactIITypeSystem::getExistingScalarParameterProbabilityTable(
-    const ExactIITypingContext &context) const {
+SpineTypeSystem::getExistingScalarParameterProbabilityTable(
+    const SpineTypingContext &context) const {
   ProbabilityTable<ExistingScalarParameterKey> table;
   // Outside of any loop (a top-level statement or the return value), strongly
   // prefer reading the recurrence variables so their loops stay alive.
@@ -513,4 +482,70 @@ ExactIITypeSystem::getExistingScalarParameterProbabilityTable(
     for (const std::string &name : recurrenceVariables)
       table[name] = USE_AFTER_LOOP_WEIGHT;
   return table;
+}
+
+TransferFnArray<ast::StructuredForStatement>
+ExactIITypeSystem::getStructuredForStatementTransferFns() {
+  return combineGetTransferFns<ast::StructuredForStatement>(
+      [&](auto &&typeSystem) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(typeSystem)>,
+                                     LoopMemory>) {
+          // Every loop body is innermost until it nests a loop of its own, so
+          // the memory type system is switched on for all of them (and off
+          // again by 'getStatementListTransferFns' as soon as a nested loop
+          // appears). The default context it is enabled with is empty, which is
+          // also what makes the body a fresh scope: an array read in the
+          // enclosing loop may be written in this one.
+          return LoopMemory::enableTypeSystemFor<
+              ast::StructuredForStatement, ast::StructuredForStatement::BODY>(
+              typeSystem.getStructuredForStatementTransferFns(),
+              LoopMemoryTypingContext());
+        } else {
+          return typeSystem.getStructuredForStatementTransferFns();
+        }
+      });
+}
+
+TransferFnArray<ast::StatementList>
+ExactIITypeSystem::getStatementListTransferFns() {
+  return combineGetTransferFns<ast::StatementList>([&](auto &&typeSystem) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(typeSystem)>,
+                                 LoopMemory>) {
+      // Note that these replace the memory type system's transfer functions
+      // rather than wrapping them: this is the one place where it is switched
+      // *off*, and 'OptionalTypeSystem' assumes that everything below an
+      // enabled AST node stays enabled.
+      return TransferFnArray<ast::StatementList>{
+          // The head statement is generated with the list's own context, so it
+          // is subject to the disjointness if and only if the list is.
+          /*statement=*/
+          ListTransferFn<INPUT_DEPENDENCY>(
+              [](LoopMemoryContext context) { return context; }),
+          /*statement list=*/
+          ListTransferFn<INPUT_DEPENDENCY, ast::StatementList::STATEMENT>(
+              [](LoopMemoryContext context, const LoopMemoryContext &headOutput,
+                 const ast::Statement &head) -> LoopMemoryContext {
+                // The enclosing loop stops being innermost at its first nested
+                // loop; the statements after it are plain straight-line code
+                // whose memory accesses no longer distort a measured II.
+                if (llvm::isa<ast::StructuredForStatement>(head))
+                  return std::nullopt;
+
+                return mergeHead(std::move(context), headOutput);
+              }),
+          // The accesses of the rest of the list deliberately do not bubble up:
+          // everything that must see them already does through the chain of
+          // input contexts above, and the rest of the list may have left the
+          // scope altogether.
+          /*output=*/
+          ListOutputTransferFn([](const ast::StatementList &,
+                                  LoopMemoryContext context,
+                                  const LoopMemoryContext &headOutput) {
+            return mergeHead(std::move(context), headOutput);
+          }),
+      };
+    } else {
+      return typeSystem.getStatementListTransferFns();
+    }
+  });
 }

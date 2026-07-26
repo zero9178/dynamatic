@@ -27,12 +27,19 @@ public:
 
 protected:
   /// Returns a 'TransferFn' which merges all present contexts of 'indices' and
-  /// the input context.
-  template <typename ASTNode, std::size_t... indices>
-  static auto getMergingTransferFn(std::index_sequence<indices...>) {
+  /// the input context, and applies 'transform' to the merged context before
+  /// returning it.
+  ///
+  /// 'transform' is a callable taking and returning a 'TypingContext'. It is
+  /// how state that is passed *down* to a subelement -- rather than tracked
+  /// upwards through merging -- is set on the subelement's context.
+  template <typename ASTNode, typename Transform, std::size_t... indices>
+  static auto getMergingTransferFn(Transform &&transform,
+                                   std::index_sequence<indices...>) {
     return TransferFn<TypingContext, ASTNode, INPUT_DEPENDENCY,
                       weak(indices)...>(
-        [](TypingContext result, auto &&...args) -> TypingContext {
+        [transform = std::forward<Transform>(transform)](
+            TypingContext result, auto &&...args) -> TypingContext {
           foreachInTuples(
               [&](const auto &element) {
                 // Skip over the arguments that aren't the typing context such
@@ -45,8 +52,27 @@ protected:
                 }
               },
               std::forward_as_tuple(std::forward<decltype(args)>(args)...));
-          return result;
+          return transform(std::move(result));
         });
+  }
+
+  /// Returns a 'TransferFn' which merges all present contexts of 'indices' and
+  /// the input context.
+  template <typename ASTNode, std::size_t... indices>
+  static auto getMergingTransferFn(std::index_sequence<indices...> indices_) {
+    return getMergingTransferFn<ASTNode>(
+        [](TypingContext context) { return context; }, indices_);
+  }
+
+  /// Returns a 'TransferFn' which merges all present contexts including
+  /// the input context, and applies 'transform' to the merged context before
+  /// returning it. See the overload above for what 'transform' is for.
+  template <typename ASTNode, typename Transform>
+  static auto getMergingTransferFn(Transform &&transform) {
+    return getMergingTransferFn<ASTNode>(
+        std::forward<Transform>(transform),
+        std::make_index_sequence<
+            std::tuple_size_v<typename ASTNode::SubElements>>{});
   }
 
   /// Returns a 'TransferFn' which merges all present contexts including

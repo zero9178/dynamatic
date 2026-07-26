@@ -2,8 +2,11 @@
 #define HLS_FUZZER_TARGETS_EXACTIITYPESYSTEM
 
 #include "SpineLatencyModel.h"
+#include "hls-fuzzer/ConjunctionTypeSystem.h"
+#include "hls-fuzzer/OptionalTypeSystem.h"
 #include "hls-fuzzer/Randomly.h"
 #include "hls-fuzzer/TypeSystem.h"
+#include "hls-fuzzer/VariableTypeSystem.h"
 
 #include <cstddef>
 #include <optional>
@@ -12,8 +15,12 @@
 
 namespace dynamatic::gen {
 
-/// Typing context for the 'ExactIITypeSystem'.
-struct ExactIITypingContext {
+/// Implementation details of 'ExactIITypeSystem' that are not part of its
+/// public interface.
+namespace detail {
+
+/// Typing context for the 'SpineTypeSystem'.
+struct SpineTypingContext {
   /// True while generating any AST node within the body of a loop (of any
   /// nesting depth).
   bool inLoop = false;
@@ -51,37 +58,11 @@ struct ExactIITypingContext {
   /// keeps written arrays and spine-load arrays disjoint (see
   /// 'discardExistingArrayParameter').
   bool isArrayAssignmentTarget = false;
-  /// Names of the arrays read and of the arrays written so far *in the current
-  /// innermost loop*, along the current generation path. They are grown as reads
-  /// and writes are generated (see 'getExistingArrayParameterTransferFns'),
-  /// threaded from each statement to the next and bubbled up out of expressions
-  /// (see 'mergeUsesOutput' and 'getStatementListTransferFns'), and reset when a
-  /// loop body begins (see 'getStructuredForStatementTransferFns'). Because they
-  /// live in the context they are naturally scoped to the current generation
-  /// path and discarded when the generator backtracks over a subtree -- unlike a
-  /// member set, which a discarded speculative subtree would pollute. Consulted
-  /// by 'discardExistingArrayParameter' to keep reads and writes disjoint within
-  /// one loop. Meaningful only while 'inInnermostLoop' holds.
-  std::set<std::string> loopReadArrays;
-  std::set<std::string> loopWrittenArrays;
 };
 
-/// Type system whose goal is to give the innermost loops of a generated program
-/// a known initiation interval, so that the '--resource-sharing' pass (which
-/// must not change any loop's II) can be checked against it.
-///
-/// A loop's II is lower-bounded by its longest loop-carried dependency: an
-/// iteration that reads a variable written by a previous iteration cannot start
-/// before that value has been produced. This type system therefore turns
-/// scalar assignments in innermost loops into a recurrence
-///
-///   x = <operators of total latency ~= II>(x)
-///
-/// by growing a *spine*: a path of expressions from the right-hand side's root
-/// down to a single leaf reading 'x' again. The context carries the latency
-/// still to be covered between an expression and that leaf; each operator on
-/// the spine subtracts its own latency (looked up in 'SpineLatencyModel') from
-/// it, and the leaf reading 'x' is what ends the spine.
+/// Sub type system growing the loop-carried recurrences that give an innermost
+/// loop its initiation interval. See 'ExactIITypeSystem' for what a recurrence
+/// is and why it fixes the II.
 ///
 /// The type system does *not* shape loop or statement structure: loops nest
 /// freely and any statement may appear anywhere, exactly as the unconstrained
@@ -135,47 +116,8 @@ struct ExactIITypingContext {
 ///   generator strongly biases the return value and the top-level statements
 ///   towards reading them (see 'getExistingScalarParameterProbabilityTable').
 ///   This is a bias, not a guarantee.
-///
-/// Note that all of this only bounds the II from below: buffer placement may
-/// still add latency to a recurrence in order to meet the clock period, and the
-/// II of a loop that contains another loop is dominated by the inner loop's
-/// execution rather than by any of its own recurrences. The prescribed II is
-/// therefore only expected to be met by innermost loops.
-///
-/// Array assignments are permitted (like every other statement), but within any
-/// one innermost loop no array is *both* read and written. This matters because
-/// an array that is both read and written within one loop is served by an LSQ
-/// rather than a memory controller, and the LSQ's enforced store/load ordering
-/// makes such a pair carry a loop-carried recurrence of the LSQ's (comparatively
-/// large, and here unmodeled) load latency. That recurrence stacks on top of the
-/// scalar spine and would dominate the II -- empirically the main reason a loop
-/// overshoots its prescribed II. With reads and writes disjoint inside the loop,
-/// the scalar spine is the loop's only loop-carried recurrence, so it alone
-/// fixes the II.
-///
-/// The disjointness is enforced by carrying, in the typing context, the set of
-/// arrays the current loop has already read ('loopReadArrays') and written
-/// ('loopWrittenArrays'): 'discardExistingArrayParameter' refuses to read an
-/// already-written array or write an already-read one. These sets live in the
-/// context -- not in a member of the type system -- on purpose. The generator
-/// builds the program by speculatively growing and backtracking over subtrees,
-/// and a record of a read or write made while generating a subtree that is later
-/// discarded must not survive that backtracking; a context is naturally scoped
-/// to its generation path and thrown away with it, whereas a member set would be
-/// polluted by abandoned attempts (it would both forbid arrays a discarded
-/// attempt merely tried and miss uses committed under a different attempt). The
-/// sets are reset when a loop body begins ('getStructuredForStatementTransferFns')
-/// and restored to the enclosing loop's on the way out, so an array may be read
-/// in one loop and written in another. They are threaded from each statement to
-/// the next ('getStatementListTransferFns') and bubbled up out of expressions
-/// and statements ('mergeUsesOutput'), so a read or write anywhere in a
-/// statement is visible to everything generated after it. Within one array
-/// assignment the target write is recorded on the array parameter, which the
-/// index and value depend on ('learnTargetWrite'), so a read and write of the
-/// same array in one statement is caught too. In-loop reads and writes both
-/// reuse existing arrays (see 'discardFreshArrayParameter').
-class ExactIITypeSystem final
-    : public TypeSystem<ExactIITypingContext, ExactIITypeSystem> {
+class SpineTypeSystem final
+    : public TypeSystem<SpineTypingContext, SpineTypeSystem> {
 public:
   /// Constructs a type system that makes every scalar assignment in an
   /// innermost loop carry a recurrence of about 'targetII' cycles, using the
@@ -186,24 +128,24 @@ public:
   /// 'maxOffSpineDepth' here, while the generator's own (larger) expression
   /// depth limit is what still bounds the spine itself. Keeping the two apart
   /// is what keeps a program's size independent of the II it is generated for.
-  ExactIITypeSystem(Randomly &random, const SpineLatencyModel &latencies,
-                    std::size_t targetII, std::size_t maxOffSpineDepth);
+  SpineTypeSystem(Randomly &random, const SpineLatencyModel &latencies,
+                  std::size_t targetII, std::size_t maxOffSpineDepth);
 
   bool discardScalarType(const ast::ScalarType &scalarType,
-                         const ExactIITypingContext &context) const;
+                         const SpineTypingContext &context) const;
 
   bool discardReturnType(const ast::ReturnType &returnType,
-                         const ExactIITypingContext &context) const;
+                         const SpineTypingContext &context) const;
 
   bool discardBinaryExpression(ast::BinaryExpression::Op op,
-                               const ExactIITypingContext &context) const;
+                               const SpineTypingContext &context) const;
 
   /// Discards unary expressions on a spine: the operators they lower to
   /// ('handshake.notop' for '~', a negation for '-') are not characterized in
   /// 'components.json', and '!' is a comparison against zero whose result is an
   /// 'int' regardless of the recurrence's type.
   bool discardUnaryExpression(ast::UnaryExpression::Op,
-                              const ExactIITypingContext &context) const {
+                              const SpineTypingContext &context) const {
     if (context.remainingLatency)
       return true;
 
@@ -213,17 +155,16 @@ public:
   /// Discards cast expressions on a spine: a cast changes the type of its
   /// sub-expression, which would make the operators above it operate on a
   /// different type than the recurrence's and thus have a different latency.
-  bool discardCastExpression(const ExactIITypingContext &context) const {
+  bool discardCastExpression(const SpineTypingContext &context) const {
     if (context.remainingLatency)
       return true;
 
     return isOffSpineDepthExhausted(context);
   }
 
-  bool
-  discardConditionalExpression(const ExactIITypingContext &context) const;
+  bool discardConditionalExpression(const SpineTypingContext &context) const;
 
-  bool discardArrayReadExpression(const ExactIITypingContext &context) const;
+  bool discardArrayReadExpression(const SpineTypingContext &context) const;
 
   // Note the absence of 'discardStructuredForStatement',
   // 'discardScalarAssignmentStatement' and 'discardArrayAssignmentStatement':
@@ -238,20 +179,20 @@ public:
 
   std::optional<ast::Constant>
   discardConstant(const ast::Constant &constant,
-                  const ExactIITypingContext &context);
+                  const SpineTypingContext &context);
 
   bool discardExistingScalarParameter(const ast::ScalarParameter &parameter,
-                                      const ExactIITypingContext &context);
+                                      const SpineTypingContext &context);
 
   /// Discards fresh variables anywhere within a recurrence: the spine's leaf
   /// must read the (necessarily already existing) recurrence variable, and the
   /// freely generated parts read no scalar variable at all.
-  static bool discardFreshScalarParameter(const ExactIITypingContext &context) {
+  static bool discardFreshScalarParameter(const SpineTypingContext &context) {
     return !context.recurrenceVariable.empty();
   }
 
   /// Discards an existing array chosen as an array read (on a spine or off it)
-  /// or as the array an array assignment writes to. Enforces three things:
+  /// or as the array an array assignment writes to. Enforces two things:
   /// * A spine load must not use a one-element array: it carries the recurrence
   ///   through the array's index, masked to the array's size, and a one-element
   ///   array indexes as 'arr[x & 0] == arr[0]', a loop-invariant load that the
@@ -264,54 +205,30 @@ public:
   ///   an LSQ (which a read-and-written array would be), no matter which loop the
   ///   write is in; a larger, unmodeled LSQ load latency would let the spine
   ///   overshoot its prescribed II (see 'SpineLatencyModel').
-  /// * Reads and writes are kept *per-loop disjoint*: within one innermost loop
-  ///   no array is both read and written. Such an array would be served by an LSQ
-  ///   whose store/load ordering carries a loop-carried memory recurrence that
-  ///   raises the loop's II above the scalar spine's (see the class comment). The
-  ///   arrays the current loop has already read and written are carried in the
-  ///   context ('loopReadArrays'/'loopWrittenArrays'); a read may not pick an
-  ///   already-written array and a write may not pick an already-read one. The
-  ///   sets live in the context (not a member) so that they follow the current
-  ///   generation path and are discarded when the generator backtracks over a
-  ///   subtree; a member set would be polluted by speculative, later-abandoned
-  ///   reads and writes. Because the sets are reset per loop, an array may still
-  ///   be read in one loop and written in another.
+  ///
+  /// Keeping reads and writes disjoint *within a loop* -- which an LSQ would
+  /// serialize into a loop-carried memory recurrence -- is the job of the
+  /// 'LoopMemoryTypeSystem' this is conjoined with instead.
   bool discardExistingArrayParameter(const ast::ArrayParameter &parameter,
-                                     const ExactIITypingContext &context) {
+                                     const SpineTypingContext &context) {
     std::string name = parameter.getName().str();
     if (context.spineLoadArray &&
         (parameter.getDimension() < 2 || writtenArrays.count(name)))
       return true;
     if (context.isArrayAssignmentTarget && spineLoadArrays.count(name))
       return true;
-    if (context.inInnermostLoop) {
-      if (context.isArrayAssignmentTarget) {
-        // A write target must not be an array already read in this loop.
-        if (context.loopReadArrays.count(name))
-          return true;
-      } else {
-        // A read must not be an array already written in this loop.
-        if (context.loopWrittenArrays.count(name))
-          return true;
-      }
-    }
     // Preserve the base class' element-type check (a spine load's array must
     // have the recurrence's element type, see 'discardScalarType').
     return Super::discardExistingArrayParameter(parameter, context);
   }
 
-  /// Discards a freshly created array as the target of a spine load, and every
-  /// fresh array inside an innermost loop. A fresh array's dimension is drawn at
-  /// random and may be one, which would break a spine load (see
-  /// 'discardExistingArrayParameter'); forcing reuse of an existing (necessarily
-  /// >= 2-element, and not-written) array on the spine sidesteps this. Inside an
-  /// innermost loop, fresh arrays are refused for a further reason: the per-loop
-  /// read/write sets are grown on the *existing* array parameter that is chosen
-  /// (see 'getExistingArrayParameterTransferFns'), so an in-loop read or write of
-  /// a fresh array would go unrecorded and could reintroduce a read-and-written
-  /// array. Existing arrays therefore serve every in-loop read and write.
-  static bool discardFreshArrayParameter(const ExactIITypingContext &context) {
-    return context.spineLoadArray || context.inInnermostLoop;
+  /// Discards a freshly created array as the target of a spine load. A fresh
+  /// array's dimension is drawn at random and may be one, which would break a
+  /// spine load (see 'discardExistingArrayParameter'); forcing reuse of an
+  /// existing (necessarily >= 2-element, and not-written) array on the spine
+  /// sidesteps this.
+  static bool discardFreshArrayParameter(const SpineTypingContext &context) {
+    return context.spineLoadArray;
   }
 
   /// Records, once an array is picked as a spine load, that it must not later be
@@ -349,19 +266,16 @@ public:
   TransferFnArray<ast::ConditionalExpression>
   getConditionalExpressionTransferFns() override;
 
-  /// Threads the spine into an array read's index (see the class comment) and
-  /// records the array as read in the current innermost-loop scope, so it is not
-  /// chosen as a write target in the same loop (see
-  /// 'discardExistingArrayParameter').
+  /// Threads the spine into an array read's index (see the class comment).
   TransferFnArray<ast::ArrayReadExpression>
   getArrayReadExpressionTransferFns() override;
 
   ProbabilityTable<ExpressionKey>
-  getExpressionProbabilityTable(const ExactIITypingContext &context) const;
+  getExpressionProbabilityTable(const SpineTypingContext &context) const;
 
   ProbabilityTable<ExistingScalarParameterKey>
   getExistingScalarParameterProbabilityTable(
-      const ExactIITypingContext &context) const;
+      const SpineTypingContext &context) const;
 
 private:
   /// Weight, relative to the default, given to array reads. Off a spine it
@@ -379,7 +293,7 @@ private:
   /// Returns whether the spine 'context' is on may continue into an operator of
   /// 'latency' cycles, i.e. whether that operator makes progress ('latency' is
   /// positive) without overshooting the latency still to be covered.
-  static bool canContinueSpine(const ExactIITypingContext &context,
+  static bool canContinueSpine(const SpineTypingContext &context,
                                std::size_t latency) {
     return latency > 0 && latency <= *context.remainingLatency;
   }
@@ -392,7 +306,7 @@ private:
   bool canStartSpine(ast::PrimitiveType type) const;
 
   /// Returns whether an expression off a spine has grown as deep as it may.
-  bool isOffSpineDepthExhausted(const ExactIITypingContext &context) const {
+  bool isOffSpineDepthExhausted(const SpineTypingContext &context) const {
     return context.offSpineDepth >= maxOffSpineDepth;
   }
 
@@ -403,55 +317,8 @@ private:
   ///
   /// Note that the subelements that are not expressions (an array read's array)
   /// never carry the spine.
-  static ExactIITypingContext descend(ExactIITypingContext context,
-                                      bool carriesSpine, std::size_t latency);
-
-  /// Unions the per-loop read/write sets of 'from' into 'into'.
-  static void mergeLoopUses(ExactIITypingContext &into,
-                            const ExactIITypingContext &from) {
-    into.loopReadArrays.insert(from.loopReadArrays.begin(),
-                               from.loopReadArrays.end());
-    into.loopWrittenArrays.insert(from.loopWrittenArrays.begin(),
-                                  from.loopWrittenArrays.end());
-  }
-
-  /// An output transfer function that carries the per-loop read/write sets of
-  /// the listed subelements up into the node's own output, so that an array read
-  /// or written deep inside an expression or statement becomes visible to
-  /// whatever is generated after it -- the next statement (via
-  /// 'getStatementListTransferFns') or a sibling that depends on this node. This
-  /// bubbling is what lets the context-carried sets (rather than a
-  /// backtracking-unsafe member set) enforce the per-loop read/write disjointness
-  /// (see 'ExactIITypingContext' and 'discardExistingArrayParameter'). 'Subs' are
-  /// the indices of the subelements whose sets to merge.
-  template <typename Node, std::size_t... Subs>
-  static OutputTransferFn<Node, INPUT_DEPENDENCY, Subs...> mergeUsesOutput() {
-    return OutputTransferFn<Node, INPUT_DEPENDENCY, Subs...>(
-        [](const Node &, ExactIITypingContext input, const auto &...subs) {
-          (mergeLoopUses(input, subs), ...);
-          return input;
-        });
-  }
-
-  /// Transfer function for the index and value subelements of an array
-  /// assignment. It forwards the statement's own input context -- so
-  /// 'isArrayAssignmentTarget' stays false and the spine/loop flags are the
-  /// statement's, not the array parameter's -- but merges in the arrays the
-  /// target write recorded (carried on the array parameter's output, generated
-  /// first). A read of the just-written array is then refused (see
-  /// 'discardExistingArrayParameter'), which is what catches an array read and
-  /// written within one statement.
-  static TransferFn<ast::ArrayAssignmentStatement,
-                    ast::ArrayAssignmentStatement::ARRAY, INPUT_DEPENDENCY>
-  learnTargetWrite() {
-    return TransferFn<ast::ArrayAssignmentStatement,
-                      ast::ArrayAssignmentStatement::ARRAY, INPUT_DEPENDENCY>(
-        [](const ExactIITypingContext &arrayCtx, const ast::ArrayParameter &,
-           ExactIITypingContext input) {
-          mergeLoopUses(input, arrayCtx);
-          return input;
-        });
-  }
+  static SpineTypingContext descend(SpineTypingContext context,
+                                    bool carriesSpine, std::size_t latency);
 
   Randomly &random;
   const SpineLatencyModel &latencies;
@@ -470,6 +337,257 @@ private:
   /// array and grown as they are generated.
   std::set<std::string> spineLoadArrays;
   std::set<std::string> writtenArrays;
+};
+
+/// How the loop a memory access sits in has accessed an array so far. This is
+/// the value the 'LoopMemoryTypeSystem' tracks its arrays with.
+struct ArrayUse {
+  /// True if the array is read within the loop.
+  bool read = false;
+  /// True if the array is written within the loop.
+  bool written = false;
+
+  ArrayUse merge(const ArrayUse &rhs) const {
+    return {read || rhs.read, written || rhs.written};
+  }
+
+  bool operator==(const ArrayUse &rhs) const {
+    return read == rhs.read && written == rhs.written;
+  }
+
+  void Profile(llvm::FoldingSetNodeID &id) const {
+    id.AddBoolean(read);
+    id.AddBoolean(written);
+  }
+};
+
+/// Typing context for the 'LoopMemoryTypeSystem'.
+///
+/// The variables it tracks are the arrays the loop currently being generated
+/// has read or written so far.
+struct LoopMemoryTypingContext : VariableTypingContext<ArrayUse> {
+  /// True while selecting the array an array assignment writes to, i.e. while
+  /// the access about to be tracked is a write rather than a read.
+  bool isWriteTarget = false;
+
+  LoopMemoryTypingContext merge(const LoopMemoryTypingContext &rhs) const {
+    // The flag is passed strictly downwards and therefore deliberately kept as
+    // is (see 'VariableTypeSystem').
+    LoopMemoryTypingContext result = *this;
+    result.mergeVariables(rhs);
+    return result;
+  }
+};
+
+/// Sub type system which keeps, within any one loop, the arrays that loop reads
+/// disjoint from the arrays it writes.
+///
+/// This matters because an array that is both read and written within one loop
+/// is served by an LSQ rather than a memory controller, and the LSQ's enforced
+/// store/load ordering makes such a pair carry a loop-carried recurrence of the
+/// LSQ's (comparatively large, and here unmodeled) load latency. That
+/// recurrence stacks on top of the scalar spine the 'SpineTypeSystem' grows
+/// and would dominate the II -- empirically the main reason a loop overshoots
+/// its prescribed II. With reads and writes disjoint inside the loop, the
+/// scalar spine is the loop's only loop-carried recurrence, so it alone fixes
+/// the II.
+///
+/// Every array parameter chosen inside a loop is tracked as read or written
+/// (see 'getExistingArrayParameterTransferFns' and
+/// 'getFreshArrayParameterTransferFns'), and 'discardExistingArrayParameter'
+/// then refuses to read an already-written array or to write an already-read
+/// one. Because the tracked arrays live in the typing context they are
+/// naturally scoped to the current generation path and discarded when the
+/// generator backtracks over a subtree -- unlike a member set, which a
+/// discarded speculative subtree would pollute (it would both forbid arrays a
+/// discarded attempt merely tried and miss uses committed under a different
+/// attempt).
+///
+/// A loop body opens a scope of its own (see
+/// 'getStructuredForStatementTransferFns'), so an array may be read in one loop
+/// and written in another.
+///
+/// The type system itself has no notion of *which* loops it should apply to: it
+/// is meant to be wrapped in an 'OptionalTypeSystem' and switched on for the
+/// parts of the program it should constrain, which is what 'ExactIITypeSystem'
+/// does for the bodies of the loops that are innermost (the only ones whose II
+/// is measured, and the only ones a memory recurrence would therefore distort).
+/// Where it is switched off, memory accesses are neither tracked nor
+/// constrained.
+class LoopMemoryTypeSystem final
+    : public VariableTypeSystem<LoopMemoryTypingContext, LoopMemoryTypeSystem> {
+public:
+  /// Discards an array chosen as the target of an array assignment if the
+  /// current loop already reads it, and an array chosen as a read if the
+  /// current loop already writes it.
+  static bool
+  discardExistingArrayParameter(const ast::ArrayParameter &parameter,
+                                const LoopMemoryTypingContext &context) {
+    const ArrayUse *use = context.lookupVariable(parameter.getName());
+    if (!use)
+      return false;
+
+    return context.isWriteTarget ? use->read : use->written;
+  }
+
+  /// Tracks the array an array read or an array assignment picked as read
+  /// respectively written by the current loop.
+  TransferFnArray<ast::ExistingArrayParameter>
+  getExistingArrayParameterTransferFns() override {
+    return {
+        /*output=*/
+        OutputTransferFn<ast::ExistingArrayParameter, INPUT_DEPENDENCY>(
+            [this](const ast::ExistingArrayParameter &node,
+                   LoopMemoryTypingContext context) {
+              return trackUse(std::move(context), node.getName());
+            }),
+    };
+  }
+
+  /// Tracks a freshly created array just like an existing one. A fresh array is
+  /// by construction neither read nor written yet, but tracking it is what
+  /// keeps the rest of the loop from turning it into a read-and-written one.
+  TransferFnArray<ast::ArrayParameter>
+  getFreshArrayParameterTransferFns() override {
+    return {
+        /*element type=*/getMergingTransferFn<ast::ArrayParameter>(),
+        /*output=*/
+        OutputTransferFn<ast::ArrayParameter, INPUT_DEPENDENCY>(
+            [this](const ast::ArrayParameter &node,
+                   LoopMemoryTypingContext context) {
+              return trackUse(std::move(context), node.getName());
+            }),
+    };
+  }
+
+  /// Marks the array subelement of an array assignment as the write target, so
+  /// that the access it is about to be tracked with is a write.
+  TransferFnArray<ast::ArrayAssignmentStatement>
+  getArrayAssignmentStatementTransferFns() override {
+    return {
+        /*array parameter=*/
+        getMergingTransferFn<ast::ArrayAssignmentStatement>(
+            [](LoopMemoryTypingContext context) {
+              context.isWriteTarget = true;
+              return context;
+            }),
+        // Note that the index and the value merge in the arrays the target
+        // write tracked if it has been generated before them, and vice versa:
+        // either way an array read and written within one statement is caught.
+        /*index=*/getMergingTransferFn<ast::ArrayAssignmentStatement>(),
+        /*value=*/getMergingTransferFn<ast::ArrayAssignmentStatement>(),
+        /*output=*/
+        getMergingOutputTransferFn<ast::ArrayAssignmentStatement>(),
+    };
+  }
+
+  TransferFnArray<ast::StructuredForStatement>
+  getStructuredForStatementTransferFns() override {
+    return {
+        /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
+        // The bounds are evaluated by the loop but are not part of its body:
+        // they are not subject to the loop's own disjointness, which is why
+        // they do not merge in what the body accessed either.
+        /*start=*/copyFromInput<ast::StructuredForStatement>(),
+        /*end=*/copyFromInput<ast::StructuredForStatement>(),
+        /*step=*/copyFromInput<ast::StructuredForStatement>(),
+        /*body=*/
+        TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
+            [](LoopMemoryTypingContext context) {
+              // Open a fresh scope for this loop, so its accesses are kept
+              // disjoint only among themselves. A nested loop opens its own
+              // (empty) scope in turn. Note that switching the type system on
+              // for a body from the outside does the same, as it hands the body
+              // a default (and therefore empty) context.
+              return clearVariables(std::move(context));
+            }),
+        /*output=*/
+        // The accesses of the body do not escape the loop, which restores the
+        // enclosing scope on the way out. The bounds' accesses do escape, as
+        // they are evaluated in the enclosing scope.
+        getScopedOutputTransferFn<ast::StructuredForStatement,
+                                  ast::StructuredForStatement::BODY>(),
+    };
+  }
+
+private:
+  /// Returns 'context' with 'name' tracked as read, or as written if the array
+  /// is the target of an array assignment.
+  [[nodiscard]] LoopMemoryTypingContext
+  trackUse(LoopMemoryTypingContext context, llvm::StringRef name) const {
+    ArrayUse use;
+    if (context.isWriteTarget)
+      use.written = true;
+    else
+      use.read = true;
+    return track(std::move(context), name, use);
+  }
+};
+
+} // namespace detail
+
+/// Type system whose goal is to give the innermost loops of a generated program
+/// a known initiation interval, so that the '--resource-sharing' pass (which
+/// must not change any loop's II) can be checked against it.
+///
+/// A loop's II is lower-bounded by its longest loop-carried dependency: an
+/// iteration that reads a variable written by a previous iteration cannot start
+/// before that value has been produced. This type system therefore turns
+/// scalar assignments in innermost loops into a recurrence
+///
+///   x = <operators of total latency ~= II>(x)
+///
+/// by growing a *spine*: a path of expressions from the right-hand side's root
+/// down to a single leaf reading 'x' again. The context carries the latency
+/// still to be covered between an expression and that leaf; each operator on
+/// the spine subtracts its own latency (looked up in 'SpineLatencyModel') from
+/// it, and the leaf reading 'x' is what ends the spine.
+///
+/// It combines two independent sub type systems:
+/// * The 'SpineTypeSystem', which grows those recurrences.
+/// * An optionally enabled 'LoopMemoryTypeSystem', which keeps the arrays a
+///   loop reads disjoint from the ones it writes, so that no LSQ adds a second
+///   (and larger) loop-carried recurrence on top of the spine.
+///
+/// Only the loops that are innermost carry a recurrence and only their II is
+/// ever measured, so only they need that disjointness; everywhere else it would
+/// merely cost the generated programs some diversity. Which loops those are is
+/// decided dynamically (see 'SpineTypeSystem'), which is why the memory type
+/// system is switched on and off as generation proceeds rather than applied
+/// throughout: 'getStructuredForStatementTransferFns' switches it on for every
+/// loop body -- a body is innermost until proven otherwise -- and
+/// 'getStatementListTransferFns' switches it off again for everything following
+/// a nested loop, exactly where the enclosing loop stops being innermost.
+///
+/// Note that all of this only bounds the II from below: buffer placement may
+/// still add latency to a recurrence in order to meet the clock period, and the
+/// II of a loop that contains another loop is dominated by the inner loop's
+/// execution rather than by any of its own recurrences. The prescribed II is
+/// therefore only expected to be met by innermost loops.
+class ExactIITypeSystem final
+    : public ConjunctionTypeSystemBase<
+          ExactIITypeSystem, detail::SpineTypeSystem,
+          OptionalTypeSystem<detail::LoopMemoryTypeSystem>> {
+public:
+  /// Constructs a type system that makes every scalar assignment in an
+  /// innermost loop carry a recurrence of about 'targetII' cycles, using the
+  /// latencies in 'latencies'. See 'SpineTypeSystem' for 'maxOffSpineDepth'.
+  ExactIITypeSystem(Randomly &random, const SpineLatencyModel &latencies,
+                    std::size_t targetII, std::size_t maxOffSpineDepth)
+      : ConjunctionTypeSystemBase(detail::SpineTypeSystem(random, latencies,
+                                                          targetII,
+                                                          maxOffSpineDepth),
+                                  detail::LoopMemoryTypeSystem()) {}
+
+  /// Switches the memory type system on for the body of every loop, which is
+  /// also what opens the fresh per-loop scope its disjointness is enforced
+  /// within.
+  TransferFnArray<ast::StructuredForStatement>
+  getStructuredForStatementTransferFns() override;
+
+  /// Switches the memory type system off for the statements following a nested
+  /// loop, which is where the enclosing loop stops being innermost.
+  TransferFnArray<ast::StatementList> getStatementListTransferFns() override;
 };
 
 } // namespace dynamatic::gen

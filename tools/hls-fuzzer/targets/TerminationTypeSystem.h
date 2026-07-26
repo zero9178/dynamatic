@@ -5,10 +5,7 @@
 #include "hls-fuzzer/ConjunctionTypeSystem.h"
 #include "hls-fuzzer/OptionalTypeSystem.h"
 #include "hls-fuzzer/TypeSystem.h"
-
-#include "llvm/ADT/ImmutableSet.h"
-
-#include <memory>
+#include "hls-fuzzer/VariableTypeSystem.h"
 
 namespace dynamatic::gen {
 
@@ -16,40 +13,28 @@ namespace dynamatic::gen {
 /// public interface.
 namespace detail {
 
-/// 'llvm::ImmutableSet' traits for 'std::string' elements.
-///
-/// The library's default trait profiles elements via a 'Profile' member
-/// function, which 'std::string' does not have; this instead profiles
-/// elements by their string content.
-struct IterationVariableSetInfo : llvm::ImutContainerInfo<std::string> {
-  static void Profile(llvm::FoldingSetNodeID &id, const std::string &value) {
-    id.AddString(value);
-  }
-};
-
-using VariableSet = llvm::ImmutableSet<std::string, IterationVariableSetInfo>;
-
 /// Typing context for the 'IterationVariableTypeSystem'.
-struct IterationVariableTypingContext {
-  /// The iteration variables of all enclosing loops that are currently in
-  /// scope.
-  /// Note that the generator never reassigns a variable naming, meaning we do
-  /// not need to care about C scope handling here.
-  ///
-  /// The set is backed by an immutable (persistent) data structure since
-  /// contexts are copied frequently during generation: copying it is thus
-  /// cheap, while entering a new loop only allocates the nodes needed to
-  /// represent the single newly added variable, structurally sharing
-  /// everything else with the previous set.
-  VariableSet iterationVariables{nullptr};
-
+///
+/// The variables it tracks are the iteration variables of all enclosing loops
+/// that are currently in scope. Note that the generator never reuses a variable
+/// name, meaning we do not need to care about C scope handling here.
+struct IterationVariableTypingContext : VariableTypingContext<NoValue> {
   /// True if the current expression is the target of a scalar assignment (i.e.,
   /// its left-hand side), meaning a value is about to be written to it.
   bool isWriteTarget = false;
 
   /// Returns true if 'name' refers to an in-scope loop iteration variable.
   bool isIterationVariable(llvm::StringRef name) const {
-    return iterationVariables.contains(name.str());
+    return isTracked(name);
+  }
+
+  IterationVariableTypingContext
+  merge(const IterationVariableTypingContext &rhs) const {
+    // 'isWriteTarget' is passed strictly downwards and therefore deliberately
+    // kept as is (see 'VariableTypeSystem').
+    IterationVariableTypingContext result = *this;
+    result.mergeVariables(rhs);
+    return result;
   }
 };
 
@@ -61,8 +46,8 @@ struct IterationVariableTypingContext {
 /// Writing to any other variable (a function parameter or a freshly introduced
 /// one) is harmless with respect to termination and therefore left untouched.
 class IterationVariableTypeSystem final
-    : public TypeSystem<IterationVariableTypingContext,
-                        IterationVariableTypeSystem> {
+    : public VariableTypeSystem<IterationVariableTypingContext,
+                                IterationVariableTypeSystem> {
 public:
   /// Discards an existing variable as an assignment target if it is a loop
   /// iteration variable.
@@ -77,22 +62,30 @@ public:
   getStructuredForStatementTransferFns() override {
     return {
         /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
+        // The bounds are evaluated outside of the body and may therefore write
+        // to the loop's own iteration variable.
         /*start=*/copyFromInput<ast::StructuredForStatement>(),
         /*end=*/copyFromInput<ast::StructuredForStatement>(),
         /*step=*/copyFromInput<ast::StructuredForStatement>(),
         /*body=*/
+        // Note that unlike everywhere else this is a non-weak dependency: the
+        // iteration variable has to be known before the body is generated, as
+        // the whole point is to keep the body from writing to it.
         TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY,
                    ast::StructuredForStatement::ITER_VARIABLE>(
             [this](IterationVariableTypingContext context,
                    const IterationVariableTypingContext &,
                    const std::string &iterVariable) {
-              // Add the loop's iteration variable to the set of variables that
-              // must not be written to within the body.
-              context.iterationVariables =
-                  factory->add(context.iterationVariables, iterVariable);
-              return context;
+              // Track the loop's iteration variable as one that must not be
+              // written to within the body.
+              return track(std::move(context), iterVariable, {});
             }),
-        /*output=*/copyInputToOutput<ast::StructuredForStatement>(),
+        /*output=*/
+        // The body is the scope of the loop's iteration variable: it goes out
+        // of scope again -- and may be written to freely -- once the loop is
+        // done.
+        getScopedOutputTransferFn<ast::StructuredForStatement,
+                                  ast::StructuredForStatement::BODY>(),
     };
   }
 
@@ -100,25 +93,18 @@ public:
   getScalarAssignmentStatementTransferFns() override {
     return {
         /*target=*/
-        TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
+        getMergingTransferFn<ast::ScalarAssignmentStatement>(
             [](IterationVariableTypingContext context) {
               // Mark the target such that iteration variables are rejected
               // while generating it.
               context.isWriteTarget = true;
               return context;
             }),
-        /*value=*/copyFromInput<ast::ScalarAssignmentStatement>(),
-        /*output=*/copyInputToOutput<ast::ScalarAssignmentStatement>(),
+        /*value=*/getMergingTransferFn<ast::ScalarAssignmentStatement>(),
+        /*output=*/
+        getMergingOutputTransferFn<ast::ScalarAssignmentStatement>(),
     };
   }
-
-private:
-  /// Factory backing every set produced for
-  /// 'IterationVariableTypingContext::iterationVariables'.
-  /// Held behind a 'unique_ptr' as the type system itself must stay movable for
-  /// conjunction.
-  std::unique_ptr<VariableSet::Factory> factory =
-      std::make_unique<VariableSet::Factory>();
 };
 
 } // namespace detail
