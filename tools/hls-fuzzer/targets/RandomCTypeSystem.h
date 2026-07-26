@@ -47,7 +47,7 @@ public:
 
   explicit RandomCTypeSystem(Randomly &random)
       : ConjunctionTypeSystemBase(DynamaticTypeSystem(),
-                                  LimitTypeSystem(getLimitOptions()),
+                                  LimitTypeSystem(random, getLimitOptions()),
                                   TerminationTypeSystem(random)) {}
 };
 } // namespace dynamatic::gen

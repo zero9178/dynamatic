@@ -3,6 +3,7 @@
 
 #include "ConjunctionTypeSystem.h"
 #include "CounterTypeSystem.h"
+#include "Randomly.h"
 #include "TypeSystem.h"
 #include <cstddef>
 
@@ -20,8 +21,28 @@ struct DepthTypingContext {
   /// The number of loops enclosing the node being generated (0 at the top
   /// level). Bounded by 'maxLoopDepth' so loops cannot nest arbitrarily deep.
   std::size_t loopDepth{};
+  /// Value 'totalNumberOfStatements' must not exceed while generating the block
+  /// -- the function body or the body of a loop -- the node being generated
+  /// belongs to. See 'DepthTypeSystem'.
+  std::size_t statementBudget{};
 };
 
+/// Type system bounding how large the generated program may grow.
+///
+/// The number of statements is bounded per *block* rather than just globally.
+/// Every block is given a statement budget when it is entered: the function
+/// body receives the entire budget of the program, and the body of a loop a
+/// uniformly drawn slice of what its enclosing block has left. The budget
+/// bounds the statements of the whole block, nested loops included, so
+/// whatever a block does not use is available to the statements that follow
+/// it.
+///
+/// Bounding the program globally only would let a block use up the entire
+/// budget of the program: since a block is generated before the statements
+/// that follow it, the first loop of a program would then always be the last
+/// statement of the block it is in, and thus deprive it of everything that
+/// makes generated programs interesting -- statements after a loop, loops
+/// following each other, and loops nested imperfectly.
 class DepthTypeSystem : public TypeSystem<DepthTypingContext, DepthTypeSystem> {
 
   /// Returns a transfer function which increments 'field' of the context of
@@ -36,15 +57,36 @@ class DepthTypeSystem : public TypeSystem<DepthTypingContext, DepthTypeSystem> {
         });
   }
 
+  /// Returns the number of statements the block 'context' belongs to may still
+  /// generate.
+  static std::size_t statementsLeft(const DepthTypingContext &context) {
+    if (context.statementBudget <= context.totalNumberOfStatements)
+      return 0;
+    return context.statementBudget - context.totalNumberOfStatements;
+  }
+
+  /// Returns the statement budget of a block nested inside the block 'context'
+  /// belongs to, drawn uniformly from what the latter has left.
+  std::size_t drawNestedBudget(const DepthTypingContext &context) const {
+    std::size_t left = statementsLeft(context);
+    if (!left)
+      return context.totalNumberOfStatements;
+
+    return context.totalNumberOfStatements +
+           random.getInteger<std::size_t>(1, left);
+  }
+
 public:
-  explicit DepthTypeSystem(std::size_t maxExpressionDepth,
+  explicit DepthTypeSystem(Randomly &random, std::size_t maxExpressionDepth,
                            std::size_t maxTotalStatements,
                            std::size_t maxLoopDepth)
-      : maxExpressionDepth(maxExpressionDepth),
+      : random(random), maxExpressionDepth(maxExpressionDepth),
         maxTotalStatements(maxTotalStatements), maxLoopDepth(maxLoopDepth) {}
 
   bool discardStructuredForStatement(const DepthTypingContext &context) const {
-    return context.loopDepth >= maxLoopDepth;
+    // A loop needs to fit both itself and at least one statement in its body:
+    // an empty loop is of no interest to any target.
+    return context.loopDepth >= maxLoopDepth || statementsLeft(context) < 2;
   }
 
   bool discardBinaryExpression(ast::BinaryExpression::Op,
@@ -159,8 +201,25 @@ public:
     };
   }
 
-  bool discardStatementList(const DepthTypingContext &context) const {
-    return context.totalNumberOfStatements >= maxTotalStatements;
+  TransferFnArray<ast::Function> getFunctionTransferFns() override {
+    return {
+        /*return type=*/copyFromInput<ast::Function>(),
+        /*statement list=*/
+        TransferFn<ast::Function, INPUT_DEPENDENCY>(
+            [maxTotalStatements = maxTotalStatements](
+                DepthTypingContext context) {
+              // The body of the function is the outermost block and is given
+              // the entire statement budget of the program.
+              context.statementBudget = maxTotalStatements;
+              return context;
+            }),
+        /*return statement=*/copyFromInput<ast::Function>(),
+        /*output=*/copyInputToOutput<ast::Function>(),
+    };
+  }
+
+  static bool discardStatementList(const DepthTypingContext &context) {
+    return !statementsLeft(context);
   }
 
   TransferFnArray<ast::StatementList> getStatementListTransferFns() override {
@@ -192,22 +251,35 @@ public:
         /*step=*/copyFromInput<ast::StructuredForStatement>(),
         /*statements=*/
         TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-            [](DepthTypingContext context) {
+            [this](DepthTypingContext context) {
               // Entering the body descends one loop level and, like any
               // statement, counts against the statement budget.
               ++context.totalNumberOfStatements;
               ++context.loopDepth;
+              // The body is a block of its own and only gets a slice of what
+              // the block the loop is in has left.
+              context.statementBudget = drawNestedBudget(context);
               return context;
             }),
         /*output=*/
-        copyToOutput<ast::StructuredForStatement,
-                     ast::StructuredForStatement::BODY>(),
+        OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY,
+                         ast::StructuredForStatement::BODY>(
+            [](const ast::StructuredForStatement &, DepthTypingContext context,
+               const DepthTypingContext &body) {
+              // The only thing about the body that outlives the loop is how
+              // many statements it generated: its loop depth, expression depth
+              // and statement budget are scoped to it, and the statements
+              // following the loop are back in the block the loop is in.
+              context.totalNumberOfStatements = body.totalNumberOfStatements;
+              return context;
+            }),
     };
   }
 
   static ProbabilityTable<ExpressionKey>
   getExpressionProbabilityTable(const DepthTypingContext &context);
 
+  Randomly &random;
   std::size_t maxExpressionDepth{};
   std::size_t maxTotalStatements{};
   std::size_t maxLoopDepth{};
@@ -296,11 +368,12 @@ public:
     std::size_t maxLoopDepth = 3;
   };
 
-  LimitTypeSystem() : LimitTypeSystem(Options()) {}
+  explicit LimitTypeSystem(Randomly &random)
+      : LimitTypeSystem(random, Options()) {}
 
-  explicit LimitTypeSystem(const Options &options)
+  explicit LimitTypeSystem(Randomly &random, const Options &options)
       : ConjunctionTypeSystemBase(
-            details::DepthTypeSystem(options.maxExpressionDepth,
+            details::DepthTypeSystem(random, options.maxExpressionDepth,
                                      options.maxTotalStatements,
                                      options.maxLoopDepth),
             details::ParamTypeSystem(options.maxScalarParam,

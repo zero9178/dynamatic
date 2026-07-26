@@ -78,7 +78,7 @@ private:
                             std::size_t targetII)
       : ConjunctionTypeSystemBase(
             DynamaticTypeSystem(),
-            LimitTypeSystem([] {
+            LimitTypeSystem(random, [] {
               // Every limit but the expression depth is the one '--random-c'
               // generates with, so that the two generators are directly
               // comparable; see 'RandomCTypeSystem::getLimitOptions'.
