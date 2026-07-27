@@ -1,8 +1,12 @@
+// The generated program is left behind in the scratch directory of the worker
+// thread that produced it, which is a subdirectory of the working directory --
+// hence running the fuzzer from within '%t'. A single worker is asked for so
+// that the one generated program is known to be that worker's.
 // RUN: rm -rf %t && mkdir -p %t
-// RUN: hls-fuzzer --target random-c --single-program %t --no-verify
-// RUN: mv %t/test.c %t/expected.c
+// RUN: cd %t && hls-fuzzer --target random-c --num-programs 1 -j 1 --single-process --no-verify
+// RUN: mv %t/thread0/test.c %t/thread0/expected.c
 
 // Reproducing reads the seed and target options back from 'reproducer.json' and
 // regenerates the program, which must match the one generated above.
-// RUN: hls-fuzzer --reproduce %t --no-verify
-// RUN: diff %t/test.c %t/expected.c
+// RUN: hls-fuzzer --reproduce %t/thread0 --no-verify
+// RUN: diff %t/thread0/test.c %t/thread0/expected.c
