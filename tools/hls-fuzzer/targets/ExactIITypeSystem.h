@@ -28,13 +28,20 @@ struct SpineTypingContext {
   /// far*: entering a loop body sets it, and it is cleared for every statement
   /// generated after the first nested loop in that body (see
   /// 'getStructuredForStatementTransferFns' and 'getStatementListTransferFns').
-  /// Recurrences are grown only while it holds, so a loop carries recurrences up
-  /// until it first nests another loop and is plain straight-line code after.
+  /// Recurrences are grown only while it holds, so a loop carries recurrences
+  /// up until it first nests another loop and is plain straight-line code
+  /// after.
   bool inInnermostLoop = false;
   /// True while generating the target (i.e., the left-hand side) of a scalar
   /// assignment for which a recurrence is grown (i.e. one in a loop that is
   /// still innermost so far).
   bool isLoopAssignmentTarget = false;
+  /// True while generating a statement of a loop body in which some assignment
+  /// has already grown a recurrence. It is cleared when a loop body is entered
+  /// and threaded along the body's statements, so it holds for every statement
+  /// but those preceding the body's first recurrence (see
+  /// 'discardStructuredForStatement').
+  bool bodyHasSpine = false;
   /// Name of the variable written by the innermost-loop scalar assignment whose
   /// right-hand side is currently being generated. Empty if no such right-hand
   /// side is being generated; non-empty is what marks "inside a recurrence".
@@ -64,16 +71,19 @@ struct SpineTypingContext {
 /// loop its initiation interval. See 'ExactIITypeSystem' for what a recurrence
 /// is and why it fixes the II.
 ///
-/// The type system does *not* shape loop or statement structure: loops nest
-/// freely and any statement may appear anywhere, exactly as the unconstrained
-/// generator would produce. Which assignments become recurrences is decided
-/// dynamically instead. A loop body is treated as innermost -- so its scalar
-/// assignments become recurrences -- as long as no nested loop appears; a body's
-/// first nested loop makes it non-innermost and its other statements plain,
-/// unbiased straight-line code (the nested loop, innermost from its own start,
-/// carries the recurrences that matter). A loop with no nested loop at all
-/// therefore carries recurrences throughout, which is the only case the II
-/// statistic measures.
+/// The type system barely shapes loop or statement structure: loops nest freely
+/// and any statement may appear anywhere, exactly as the unconstrained
+/// generator would produce, with the single exception that a loop body must
+/// *start* with a scalar assignment (see 'discardArrayAssignmentStatement'), so
+/// that every innermost loop carries at least one recurrence rather than being
+/// a loop whose II is measured but which nothing in it bounds. Which
+/// assignments become recurrences is decided dynamically. A loop body is
+/// treated as innermost -- so its scalar assignments become recurrences -- as
+/// long as no nested loop appears; a body's first nested loop makes it
+/// non-innermost and its other statements plain, unbiased straight-line code
+/// (the nested loop, innermost from its own start, carries the recurrences that
+/// matter). A loop with no nested loop at all therefore carries recurrences
+/// throughout, which is the only case the II statistic measures.
 ///
 /// The generator emits a statement list top-down (its head first; see
 /// 'getStatementListTransferFns'), so this bit ('inInnermostLoop') is threaded
@@ -166,13 +176,33 @@ public:
 
   bool discardArrayReadExpression(const SpineTypingContext &context) const;
 
-  // Note the absence of 'discardStructuredForStatement',
-  // 'discardScalarAssignmentStatement' and 'discardArrayAssignmentStatement':
-  // this type system does not constrain loop or statement structure at all (see
-  // the class comment). Loops may nest freely and any statement may appear
-  // anywhere, exactly as the unconstrained generator would produce them. The
-  // only memory constraint is on *which array* a read or write may pick (see
-  // 'discardExistingArrayParameter'), not on whether a statement may appear.
+  /// Discards a nested loop as long as the loop body it would appear in has not
+  /// grown a recurrence yet, which is what makes every loop body start with one
+  /// (see 'discardArrayAssignmentStatement').
+  static bool discardStructuredForStatement(const SpineTypingContext &context) {
+    return needsSpineFirst(context);
+  }
+
+  /// Discards an array assignment as long as the loop body it would appear in
+  /// has not grown a recurrence yet. Together with
+  /// 'discardStructuredForStatement' this leaves a scalar assignment as the
+  /// only statement a loop body can start with, and a scalar assignment in a
+  /// body that is still innermost always grows a recurrence (see
+  /// 'getScalarAssignmentStatementTransferFns'). Every innermost loop therefore
+  /// carries at least one recurrence, rather than being a loop whose II is
+  /// measured but which nothing in it ever bounds.
+  ///
+  /// Only the *first* statement is constrained: once the body has its
+  /// recurrence, loops nest and statements appear as freely as before.
+  static bool
+  discardArrayAssignmentStatement(const SpineTypingContext &context) {
+    return needsSpineFirst(context);
+  }
+
+  // Note the absence of 'discardScalarAssignmentStatement': a scalar assignment
+  // may appear anywhere, and the only memory constraint is on *which array* a
+  // read or write may pick (see 'discardExistingArrayParameter'), not on
+  // whether a statement may appear.
 
   // Note that these two are not 'const' as their default implementations in the
   // base class are not either.
@@ -308,6 +338,13 @@ private:
   /// Returns whether an expression off a spine has grown as deep as it may.
   bool isOffSpineDepthExhausted(const SpineTypingContext &context) const {
     return context.offSpineDepth >= maxOffSpineDepth;
+  }
+
+  /// Returns whether the statement 'context' belongs to must be the recurrence
+  /// its loop body still lacks, i.e. whether it sits in a body that is
+  /// innermost so far and has not grown one yet.
+  static bool needsSpineFirst(const SpineTypingContext &context) {
+    return context.inInnermostLoop && !context.bodyHasSpine;
   }
 
   /// Returns the context of a subelement of the expression 'context' belongs

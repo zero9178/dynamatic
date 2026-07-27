@@ -208,17 +208,20 @@ SpineTypeSystem::getStructuredForStatementTransferFns() {
       TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
           [](SpineTypingContext context) {
             // A loop body starts out treated as innermost, so its assignments
-            // become recurrences until (and unless) it nests another loop.
+            // become recurrences until (and unless) it nests another loop, and
+            // it starts out without a recurrence of its own, which is what
+            // forces its first statement to be one.
             context.inLoop = true;
             context.inInnermostLoop = true;
+            context.bodyHasSpine = false;
             return context;
           }),
       /*output=*/
       OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
           [](const ast::StructuredForStatement &, SpineTypingContext context) {
-            // This loop is a nested loop in its enclosing body; from here on the
-            // enclosing loop is no longer innermost (see the class comment and
-            // 'getStatementListTransferFns', which carries this bit to the
+            // This loop is a nested loop in its enclosing body; from here on
+            // the enclosing loop is no longer innermost (see the class comment
+            // and 'getStatementListTransferFns', which carries this bit to the
             // statements that follow).
             context.inInnermostLoop = false;
             return context;
@@ -230,16 +233,17 @@ TransferFnArray<ast::StatementList>
 SpineTypeSystem::getStatementListTransferFns() {
   return {
       // The list is right-recursive -- STATEMENT holds the head statement,
-      // STATEMENT_LIST the rest -- and the generator emits it top-down: the head
-      // is generated first, then the statements after it. So the head carries
-      // 'inInnermostLoop' straight from the list's input, while the following
-      // statements inherit it from the head's *output* (a strong dependency,
-      // which is also what forces the head to be generated first). A loop clears
-      // the bit on its way out (see 'getStructuredForStatementTransferFns'), so
-      // once one is reached going forwards every statement after it is generated
-      // as plain straight-line code. A loop with no nested loop therefore keeps
-      // recurrences throughout; one that nests a loop keeps them only in the run
-      // of statements that precede its first nested loop. Generating the head
+      // STATEMENT_LIST the rest -- and the generator emits it top-down: the
+      // head is generated first, then the statements after it. So the head
+      // carries 'inInnermostLoop' straight from the list's input, while the
+      // following statements inherit it from the head's *output* (a strong
+      // dependency, which is also what forces the head to be generated first).
+      // A loop clears the bit on its way out (see
+      // 'getStructuredForStatementTransferFns'), so once one is reached going
+      // forwards every statement after it is generated as plain straight-line
+      // code. A loop with no nested loop therefore keeps recurrences
+      // throughout; one that nests a loop keeps them only in the run of
+      // statements that precede its first nested loop. Generating the head
       // first is also what lets the top-down recursion terminate, as the
       // statement budget is only spent by generating the head (see
       // 'LimitTypeSystem').
@@ -250,6 +254,10 @@ SpineTypeSystem::getStatementListTransferFns() {
           [](SpineTypingContext context, const SpineTypingContext &headOutput,
              const ast::Statement &) {
             context.inInnermostLoop = headOutput.inInnermostLoop;
+            // Whether the body already has its recurrence is threaded the same
+            // way, so only the statements up to the first one are constrained
+            // (see 'discardArrayAssignmentStatement').
+            context.bodyHasSpine = headOutput.bodyHasSpine;
             return context;
           }),
       /*output=*/copyInputToOutput<ast::StatementList>(),
@@ -289,9 +297,13 @@ SpineTypeSystem::getScalarAssignmentStatementTransferFns() {
           [this](const ast::ScalarAssignmentStatement &node,
                  SpineTypingContext context) {
             // Record the recurrence variable so it can be kept alive after the
-            // loop (see 'getExistingScalarParameterProbabilityTable').
-            if (context.inInnermostLoop)
+            // loop (see 'getExistingScalarParameterProbabilityTable'), and note
+            // that the body now has the recurrence its other statements were
+            // waiting for (see 'discardArrayAssignmentStatement').
+            if (context.inInnermostLoop) {
               recurrenceVariables.insert(node.getVariable().str());
+              context.bodyHasSpine = true;
+            }
             return context;
           }),
   };
