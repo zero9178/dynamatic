@@ -2,6 +2,8 @@
 
 // CHECK-LABEL:   hw.module @multiExit
 // CHECK:         %{{.*}}, %[[ENTRY:.*]] = hw.instance "fork0"
+// CHECK:         %[[REC0:.*]] = hw.instance "mux0"
+// CHECK:         %[[REC1:.*]] = hw.instance "mux1"
 // CHECK:         %{{.*}}, %[[EXIT_A:.*]] = hw.instance "cond_brExtra"
 
 // Each exit channel is forked: the original consumer keeps the first output, the
@@ -19,12 +21,14 @@
 // CHECK:         hw.instance "ii_exit_sink{{[0-9]*}}" {{.*}}(ins: %[[MERGE_OUT]]
 // CHECK:         hw.instance "ii_exit_sink{{[0-9]*}}" {{.*}}(ins: %[[MERGE_IDX]]
 
-// The monitor observes the control merge's entry and back-edge inputs and the
-// merged exit channel.
-// CHECK:         hw.instance "ii_monitor_control_merge0" @ii_monitor_1_1(
+// The monitor observes the control merge's entry and back-edge inputs, the
+// merged exit channel and the loop's two recurrence channels.
+// CHECK:         hw.instance "ii_monitor_control_merge0" @ii_monitor_1_1_32_32(
 // CHECK-SAME:      entry: %[[ENTRY]]
 // CHECK-SAME:      backedge: %[[BACKEDGE]]
 // CHECK-SAME:      exit: %[[MERGE_OUT]]
+// CHECK-SAME:      rec0: %[[REC0]]
+// CHECK-SAME:      rec1: %[[REC1]]
 
 module {
   handshake.func @multiExit(%arg0: !handshake.channel<i32>, %arg1: !handshake.channel<i32>, %arg2: !handshake.control<>, ...) -> !handshake.control<> attributes {argNames = ["in0", "in1", "start"], resNames = ["end"]} {

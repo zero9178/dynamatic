@@ -22,6 +22,7 @@
 #include "dynamatic/Dialect/Handshake/MemoryInterfaces.h"
 #include "dynamatic/Support/Attribute.h"
 #include "dynamatic/Support/Backedge.h"
+#include "dynamatic/Support/CFG.h"
 #include "dynamatic/Support/RTL/RTL.h"
 #include "dynamatic/Support/Utils/Utils.h"
 #include "dynamatic/Transforms/HandshakeMaterialize.h"
@@ -2291,6 +2292,11 @@ struct IIMonitorSpec {
   /// Name/result index of the instance producing the loop's own exit channel.
   std::string exitName;
   unsigned exitResultIdx;
+  /// Name/result index of the instances producing the loop's recurrence
+  /// channels, i.e. the outputs of the muxes carrying a value from one
+  /// iteration to the next (see 'getLoopRecurrenceChannels'). May be empty for
+  /// a loop that carries no value at all.
+  SmallVector<std::pair<std::string, unsigned>> recurrenceChannels;
   /// Nesting depth of the loop (1 for a top-level loop, 2 for a loop nested
   /// one level deep, ...).
   unsigned loopDepth;
@@ -2335,6 +2341,86 @@ static SmallVector<OpResult> getLoopExitChannels(ControlLoop *loop,
     }
   }
   return exitChannels;
+}
+
+/// Returns the basic blocks 'loop' spans, as the 'handshake.bb' attributes of
+/// the operations on its control network. This is what lets the data side of
+/// the loop be identified: data operations carry no control-typed results and
+/// are therefore not connected in the control graph, so loop membership can
+/// only be decided through the block they belong to.
+static DenseSet<unsigned> getLoopBlocks(ControlLoop *loop) {
+  DenseSet<unsigned> blocks;
+  for (ControlNode *node : loop->getBlocks()) {
+    if (!node->op)
+      continue;
+    if (std::optional<unsigned> bb = getLogicBB(node->op))
+      blocks.insert(*bb);
+  }
+  return blocks;
+}
+
+/// Collects the *recurrence channels* of 'loop': the output channels of the
+/// muxes that carry a value from one of its iterations to the next.
+///
+/// Such a mux sits in one of the loop's blocks and selects between a value
+/// coming from outside the loop (the initial value, used by the first
+/// iteration) and one produced inside it (the value computed by the previous
+/// iteration, used by every later one). Its output is what an iteration reads
+/// the loop-carried value from.
+///
+/// This is the one channel of a loop that cannot run ahead of the loop-carried
+/// dependency, which is what makes it the right place to measure an II: the
+/// token an iteration reads is produced by the previous iteration's own
+/// computation, so two consecutive firings are always a full recurrence apart.
+/// The loop's control network, by contrast, forms a cycle of its own (the
+/// iteration variable, the bound comparison and the branch) which is typically
+/// far shorter, and is coupled to the data only through the buffers feeding the
+/// muxes' select inputs; until those fill up it advances at its own rate, so a
+/// measurement taken there reads far too little on a loop that runs only a few
+/// iterations.
+///
+/// A mux whose data operands all come from within the loop is not loop-carried
+/// (it merely selects between values computed in the same iteration) and is
+/// skipped, as is one whose operands all come from outside (it belongs to an
+/// enclosing loop). The latter is what keeps the muxes of an enclosing loop out
+/// of a nested loop's channels even though they share its blocks.
+///
+/// Note that it is the mux's *output* that is observed and not the back edge
+/// feeding it. The two fire in the very same cycles save for the first
+/// iteration, where the output carries the initial value instead: that token
+/// did not come from the loop-carried dependency, so the interval it opens is
+/// typically a cycle longer than the rest. Observing the back edge would drop
+/// it, but there is nothing to gain by doing so -- the monitor keeps the
+/// *shortest* interval of each channel, which discards that one anyway -- and
+/// one observation per activation to lose, which is what still makes a loop of
+/// two iterations measurable at all.
+static SmallVector<OpResult>
+getLoopRecurrenceChannels(ControlLoop *loop, handshake::FuncOp funcOp) {
+  DenseSet<unsigned> blocks = getLoopBlocks(loop);
+
+  auto isInLoop = [&](Value value) {
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp)
+      // A function argument is by definition defined outside of every loop.
+      return false;
+    std::optional<unsigned> bb = getLogicBB(defOp);
+    return bb && blocks.contains(*bb);
+  };
+
+  SmallVector<OpResult> channels;
+  for (auto muxOp : funcOp.getBodyBlock()->getOps<handshake::MuxOp>()) {
+    std::optional<unsigned> bb = getLogicBB(muxOp);
+    if (!bb || !blocks.contains(*bb))
+      continue;
+
+    ValueRange dataOperands = muxOp.getDataOperands();
+    if (llvm::none_of(dataOperands, isInLoop) ||
+        llvm::all_of(dataOperands, isInLoop))
+      continue;
+
+    channels.push_back(cast<OpResult>(muxOp.getResult()));
+  }
+  return channels;
 }
 
 /// Combines a set of control channels into a single channel that produces a
@@ -2410,6 +2496,15 @@ static unsigned getMaxLoopDepth(ControlLoop *loop) {
 ///   * the exit channel -- the loop's own conditional-branch result(s) leaving
 ///     the loop; a token here closes and reports the window.
 ///
+/// plus every *recurrence channel* of the loop (see
+/// 'getLoopRecurrenceChannels'), from which it measures the II proper. The
+/// three control channels above only delimit the window and count iterations:
+/// the interval between two tokens on the control network is not the loop's II
+/// while its buffers still have room, as the control cycle is much shorter than
+/// the loop-carried dependency and runs ahead until backpressure builds up. The
+/// recurrence channels cannot do that, so the interval between two of their
+/// tokens is the II from the very first iteration on.
+///
 /// Crucially the monitor taps the merge's *input* channels, not its index
 /// *output*. The control merge is not combinational: internally it buffers
 /// (a one-slot break-ready buffer feeding an eager output fork), so under
@@ -2464,6 +2559,17 @@ static SmallVector<IIMonitorSpec> detectIIMonitors(handshake::FuncOp funcOp,
     if (entryChannels.empty() || backedgeChannels.empty())
       continue;
 
+    // Note that these are observed individually rather than combined into a
+    // single channel: the II is the *slowest* of them, which a combined channel
+    // (firing whenever any of them does) could not tell apart from a fast one.
+    // They are also collected before the channels below, as combining those
+    // rewrites the function and leaves behind operations with no block of their
+    // own, which is what loop membership is decided by here.
+    SmallVector<std::pair<std::string, unsigned>> recurrenceChannels;
+    for (OpResult channel : getLoopRecurrenceChannels(loop, funcOp))
+      recurrenceChannels.emplace_back(getUniqueName(channel.getOwner()).str(),
+                                      channel.getResultNumber());
+
     // Observe the loop's own exit; by the causality argument above this is safe
     // even for perfect (II=1) pipelining.
     OpResult entryChannel =
@@ -2482,7 +2588,8 @@ static SmallVector<IIMonitorSpec> detectIIMonitors(handshake::FuncOp funcOp,
                      getUniqueName(backedgeChannel.getOwner()).str(),
                      backedgeChannel.getResultNumber(),
                      getUniqueName(exitChannel.getOwner()).str(),
-                     exitChannel.getResultNumber(), loop->getLoopDepth(),
+                     exitChannel.getResultNumber(),
+                     std::move(recurrenceChannels), loop->getLoopDepth(),
                      getMaxLoopDepth(loop)});
   }
   return specs;
@@ -2490,28 +2597,51 @@ static SmallVector<IIMonitorSpec> detectIIMonitors(handshake::FuncOp funcOp,
 
 /// Returns (creating it if necessary) the external HW module for an
 /// 'ii_monitor' with the given parameters. The module name encodes the
-/// parameters so that monitors with different parameters get distinct modules.
+/// parameters so that monitors with different parameters get distinct modules;
+/// as the name cannot capture the observed channels' types in full, an existing
+/// module is only reused if its ports match exactly and the name is
+/// disambiguated with a counter otherwise.
 static hw::HWModuleExternOp
 getOrCreateIIMonitorExtern(mlir::ModuleOp topModOp, OpBuilder &builder,
                            unsigned loopDepth, unsigned loopMaxDepth,
-                           Type entryType, Type backedgeType, Type exitType) {
-  std::string name =
-      ("ii_monitor_" + Twine(loopDepth) + "_" + Twine(loopMaxDepth)).str();
-  if (auto extOp = topModOp.lookupSymbol<hw::HWModuleExternOp>(name))
-    return extOp;
-
+                           Type entryType, Type backedgeType, Type exitType,
+                           ArrayRef<Type> recurrenceTypes) {
   MLIRContext *ctx = builder.getContext();
   ModuleBuilder modBuilder(ctx);
   modBuilder.addInput("entry", entryType);
   modBuilder.addInput("backedge", backedgeType);
   modBuilder.addInput("exit", exitType);
+  for (auto [idx, type] : llvm::enumerate(recurrenceTypes))
+    modBuilder.addInput("rec" + std::to_string(idx), type);
   modBuilder.addClkAndRst();
+  hw::ModulePortInfo ports = modBuilder.getPortInfo();
+
+  // The recurrence channels' data widths are part of the name as they are what
+  // makes two otherwise identical monitors need different modules.
+  std::string base =
+      ("ii_monitor_" + Twine(loopDepth) + "_" + Twine(loopMaxDepth)).str();
+  for (Type type : recurrenceTypes)
+    base += "_" + std::to_string(handshake::getHandshakeTypeBitWidth(type));
+
+  SmallVector<Type> inputTypes{entryType, backedgeType, exitType};
+  llvm::append_range(inputTypes, recurrenceTypes);
+  Type i1Type = IntegerType::get(ctx, 1);
+  inputTypes.append({i1Type, i1Type});
+
+  std::string name = base;
+  for (unsigned attempt = 0;; ++attempt) {
+    auto extOp = topModOp.lookupSymbol<hw::HWModuleExternOp>(name);
+    if (!extOp)
+      break;
+    if (llvm::equal(extOp.getModuleType().getInputTypes(), inputTypes))
+      return extOp;
+    name = base + "_" + std::to_string(attempt);
+  }
 
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPointToEnd(topModOp.getBody());
-  auto extOp = builder.create<hw::HWModuleExternOp>(builder.getUnknownLoc(),
-                                                    builder.getStringAttr(name),
-                                                    modBuilder.getPortInfo());
+  auto extOp = builder.create<hw::HWModuleExternOp>(
+      builder.getUnknownLoc(), builder.getStringAttr(name), ports);
 
   // Annotate with the RTL name and parameters so the backend can instantiate
   // the monitor through the unit-generation logic.
@@ -2560,11 +2690,28 @@ static void insertIIMonitors(hw::HWModuleOp hwModOp,
     Value backedgeVal = backedgeIt->second->getResult(spec.backedgeResultIdx);
     Value exitVal = exitIt->second->getResult(spec.exitResultIdx);
 
+    // A recurrence channel whose instance cannot be found is dropped rather
+    // than failing the whole monitor: the loop is still measurable, only from
+    // one recurrence less.
+    SmallVector<Value> recurrenceVals;
+    for (const auto &[name, resultIdx] : spec.recurrenceChannels) {
+      auto it = byName.find(name);
+      if (it != byName.end())
+        recurrenceVals.push_back(it->second->getResult(resultIdx));
+    }
+
+    SmallVector<Type> recurrenceTypes;
+    for (Value val : recurrenceVals)
+      recurrenceTypes.push_back(val.getType());
+
     hw::HWModuleExternOp extOp = getOrCreateIIMonitorExtern(
         topModOp, builder, spec.loopDepth, spec.loopMaxDepth,
-        entryVal.getType(), backedgeVal.getType(), exitVal.getType());
+        entryVal.getType(), backedgeVal.getType(), exitVal.getType(),
+        recurrenceTypes);
 
-    SmallVector<Value> operands{entryVal, backedgeVal, exitVal, clkVal, rstVal};
+    SmallVector<Value> operands{entryVal, backedgeVal, exitVal};
+    llvm::append_range(operands, recurrenceVals);
+    operands.append({clkVal, rstVal});
     builder.create<hw::InstanceOp>(
         hwModOp.getLoc(), extOp,
         builder.getStringAttr("ii_monitor_" + spec.loopName), operands);

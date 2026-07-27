@@ -1,20 +1,28 @@
 // RUN: dynamatic-opt --lower-handshake-to-hw=instrument-ii=true %s | FileCheck %s
 // RUN: dynamatic-opt --lower-handshake-to-hw %s | FileCheck %s --check-prefix=NOINSTR
 
+// Both muxes select between a value from outside the loop and one fed back from
+// within it, so both are recurrence channels of the loop and both are observed.
 // CHECK-LABEL:   hw.module @selfLoop
 // CHECK:           %{{.*}}, %[[ENTRY:.*]] = hw.instance "fork0"
+// CHECK:           %[[REC0:.*]] = hw.instance "mux0"
+// CHECK:           %[[REC1:.*]] = hw.instance "mux1"
 // CHECK:           %[[BACKEDGE:.*]], %[[EXIT:.*]] = hw.instance "cond_br2"
-// CHECK:           hw.instance "ii_monitor_control_merge0" @ii_monitor_1_1(
+// CHECK:           hw.instance "ii_monitor_control_merge0" @ii_monitor_1_1_32_32(
 // CHECK-SAME:        entry: %[[ENTRY]]
 // CHECK-SAME:        backedge: %[[BACKEDGE]]
 // CHECK-SAME:        exit: %[[EXIT]]
+// CHECK-SAME:        rec0: %[[REC0]]
+// CHECK-SAME:        rec1: %[[REC1]]
 // CHECK-SAME:        clk:
 // CHECK-SAME:        rst:
 // CHECK-SAME:      ) -> ()
-// CHECK:         hw.module.extern @ii_monitor_1_1(
+// CHECK:         hw.module.extern @ii_monitor_1_1_32_32(
 // CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
 // CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
 // CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
+// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.channel<i32>
+// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.channel<i32>
 // CHECK-SAME:      attributes {hw.name = "ii_monitor", hw.parameters = {LOOP_DEPTH = 1 : ui32, LOOP_MAX_DEPTH = 1 : ui32}}
 
 // Without the option, no monitor is inserted.

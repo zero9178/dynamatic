@@ -29,12 +29,18 @@ void IIStatistic::update(const std::filesystem::path &outputDir) {
 
   // The 'ii_monitor' reports each measured loop activation window with a line
   // of the form:
-  //   'II_INSTRUMENT: loop=<path> depth=<d>/<m> II=<float|n/a>
-  //   iterations=<int>'
-  // where 'II' is the average II measured over the window (or 'n/a' when the
-  // window ran a single iteration), 'depth' is the loop's nesting depth 'd' and
-  // the deepest depth 'm' reachable in its nest (equal to 'd' for an innermost
-  // loop), and 'iterations' the number of iterations observed.
+  //   'II_INSTRUMENT: loop=<path> drained=<bool> depth=<d>/<m> II=<int|n/a>
+  //   IIctrl=<float|n/a> iterations=<int>'
+  // where 'II' is measured on the loop's recurrence channels -- the shortest
+  // interval each of them was fired at, maximized over them (or 'n/a' when the
+  // window fired none of them twice) -- 'depth' is the loop's nesting depth 'd'
+  // and the deepest depth 'm' reachable in its nest (equal to 'd' for an
+  // innermost loop), and 'iterations' the number of iterations observed.
+  //
+  // 'IIctrl' -- the average interval between the loop's control tokens -- is
+  // deliberately ignored: the control network runs ahead of the loop-carried
+  // dependency until the buffers coupling it to the data fill up, so it reads
+  // far too low on a window of a few iterations (see 'ii_monitor').
   for (llvm::line_iterator it(**buffer, /*SkipBlanks=*/true); !it.is_at_eof();
        ++it) {
     llvm::StringRef ref = *it;
@@ -72,7 +78,14 @@ void IIStatistic::update(const std::filesystem::path &outputDir) {
     }
 
     // 'II=n/a' fails to parse as a double and is skipped here; such windows
-    // only contribute to the iteration histogram above.
+    // only contribute to the iteration histogram above. So is a window the
+    // monitor could not see to the end of ('drained=false'), which is missing
+    // however many of its intervals had yet to arrive and can therefore only
+    // report an II that is too large.
+    std::optional<llvm::StringRef> drainedField = field("drained=");
+    if (drainedField && *drainedField != "true")
+      continue;
+
     if (std::optional<llvm::StringRef> iiField = field("II=")) {
       double ii = 0.0;
       if (!iiField->getAsDouble(ii)) {

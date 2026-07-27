@@ -57,13 +57,18 @@ void ExactIIStatistic::update(const std::filesystem::path &sourceFile,
 
   // The 'ii_monitor' reports each measured loop activation window with a line
   // of the form:
-  //   'II_INSTRUMENT: loop=<path> depth=<d>/<m> II=<float|n/a>
-  //   iterations=<int>'
-  // where 'II' is the average II measured over the window (or 'n/a' when the
-  // window ran a single iteration) and 'depth' is the loop's nesting depth 'd'
-  // and the deepest depth 'm' reachable in its nest. An innermost loop is one
-  // for which 'd == m'; only those are expected to meet the wanted II (see
-  // 'ExactIITypeSystem').
+  //   'II_INSTRUMENT: loop=<path> drained=<bool> depth=<d>/<m> II=<int|n/a>
+  //   IIctrl=<float|n/a> iterations=<int>'
+  // where 'II' is measured on the loop's recurrence channels -- the shortest
+  // interval each of them was fired at, maximized over them -- and 'depth' is
+  // the loop's nesting depth 'd' and the deepest depth 'm' reachable in its
+  // nest. An innermost loop is one for which 'd == m'; only those are expected
+  // to meet the wanted II (see 'ExactIITypeSystem').
+  //
+  // A window that fired no recurrence channel twice reports 'II=n/a' and is
+  // skipped: a loop that carries nothing from one iteration to the next (which
+  // the type system does not attempt to give an II) has no II to compare
+  // against, and neither has a window of a single iteration.
   for (llvm::line_iterator it(**buffer, /*SkipBlanks=*/true); !it.is_at_eof();
        ++it) {
     llvm::StringRef ref = *it;
@@ -91,8 +96,16 @@ void ExactIIStatistic::update(const std::filesystem::path &sourceFile,
         depth != maxDepth)
       continue;
 
-    // 'II=n/a' (a single-iteration window, no measurable II) fails to parse as
-    // a double and is skipped.
+    // A window the monitor could not see to the end of ('drained=false') is
+    // missing however many of its intervals had yet to arrive, so the shortest
+    // one it saw may not be the shortest the loop has. Such a window can only
+    // report an II that is too large and is dropped.
+    std::optional<llvm::StringRef> drainedField = field("drained=");
+    if (drainedField && *drainedField != "true")
+      continue;
+
+    // 'II=n/a' (no recurrence channel fired twice) fails to parse as a double
+    // and is skipped.
     std::optional<llvm::StringRef> iiField = field("II=");
     if (!iiField)
       continue;
