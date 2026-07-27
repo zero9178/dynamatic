@@ -451,6 +451,7 @@ public:
   getFreshArrayParameterTransferFns() override {
     return {
         /*element type=*/getMergingTransferFn<ast::ArrayParameter>(),
+        /*dimension=*/getMergingTransferFn<ast::ArrayParameter>(),
         /*output=*/
         OutputTransferFn<ast::ArrayParameter, INPUT_DEPENDENCY>(
             [this](const ast::ArrayParameter &node,
