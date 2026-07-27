@@ -137,6 +137,15 @@ struct SpineTypingContext {
 ///   operator that still fits outweighs it by 'SPINE_CONTINUE_WEIGHT', so the
 ///   spine only ends early once every one of them has been discarded.
 ///
+/// The one-cycle array loads an integer recurrence needs are not left to chance
+/// either: an array a spine may load from must have at least two elements, must
+/// not be written anywhere in the program, and must have exactly the
+/// recurrence's element type, and few enough programs happen to contain one
+/// that a spine which had to find one would usually fail to. A spine may
+/// therefore *create* the array it loads from (see 'discardArrayDimension'),
+/// which is what makes every II reachable rather than only the multiples of a
+/// multiplication's latency.
+///
 /// Everything that hangs off the spine (the other operand of each of its
 /// operators) stays a freely generated expression, so programs keep their
 /// diversity: only one path through each right-hand side is prescribed. Within
@@ -256,20 +265,24 @@ public:
     return !context.recurrenceVariable.empty();
   }
 
+  /// Minimum number of elements of an array a spine loads from. The recurrence
+  /// is carried through the array's index, masked to the array's size, and a
+  /// one-element array indexes as 'arr[x & 0] == arr[0]', a loop-invariant load
+  /// that the frontend's LLVM optimizer hoists out of the loop. That severs the
+  /// loop-carried dependency, so the loop's II collapses towards one. Two or
+  /// more elements keep the load's address dependent on the recurrence.
+  constexpr static std::size_t MIN_SPINE_LOAD_DIMENSION = 2;
+
   /// Discards an existing array chosen as an array read (on a spine or off it)
   /// or as the array an array assignment writes to. Enforces two things:
-  /// * A spine load must not use a one-element array: it carries the recurrence
-  ///   through the array's index, masked to the array's size, and a one-element
-  ///   array indexes as 'arr[x & 0] == arr[0]', a loop-invariant load that the
-  ///   frontend's LLVM optimizer hoists out of the loop. That severs the
-  ///   loop-carried dependency, so the loop's II collapses towards one. Two or
-  ///   more elements keep the load's address dependent on the recurrence.
-  /// * Spine-load arrays and written arrays are kept *function-wide disjoint*: a
-  ///   spine load's array is never written anywhere. A spine load's modeled
-  ///   latency assumes a memory controller, so its array must never be served by
-  ///   an LSQ (which a read-and-written array would be), no matter which loop the
-  ///   write is in; a larger, unmodeled LSQ load latency would let the spine
-  ///   overshoot its prescribed II (see 'SpineLatencyModel').
+  /// * A spine load must not use a one-element array (see
+  ///   'MIN_SPINE_LOAD_DIMENSION').
+  /// * Spine-load arrays and written arrays are kept *function-wide disjoint*:
+  ///   a spine load's array is never written anywhere. A spine load's modeled
+  ///   latency assumes a memory controller, so its array must never be served
+  ///   by an LSQ (which a read-and-written array would be), no matter which
+  ///   loop the write is in; a larger, unmodeled LSQ load latency would let the
+  ///   spine overshoot its prescribed II (see 'SpineLatencyModel').
   ///
   /// Keeping reads and writes disjoint *within a loop* -- which an LSQ would
   /// serialize into a loop-carried memory recurrence -- is the job of the
@@ -278,7 +291,8 @@ public:
                                      const SpineTypingContext &context) {
     std::string name = parameter.getName().str();
     if (context.spineLoadArray &&
-        (parameter.getDimension() < 2 || writtenArrays.count(name)))
+        (parameter.getDimension() < MIN_SPINE_LOAD_DIMENSION ||
+         writtenArrays.count(name)))
       return true;
     if (context.isArrayAssignmentTarget && spineLoadArrays.count(name))
       return true;
@@ -287,19 +301,37 @@ public:
     return Super::discardExistingArrayParameter(parameter, context);
   }
 
-  /// Discards a freshly created array as the target of a spine load. A fresh
-  /// array's dimension is drawn at random and may be one, which would break a
-  /// spine load (see 'discardExistingArrayParameter'); forcing reuse of an
-  /// existing (necessarily >= 2-element, and not-written) array on the spine
-  /// sidesteps this.
-  static bool discardFreshArrayParameter(const SpineTypingContext &context) {
-    return context.spineLoadArray;
+  /// Widens a freshly created array to at least 'MIN_SPINE_LOAD_DIMENSION'
+  /// elements when it is the array a spine loads from. The dimension the
+  /// generator drew may be one, which would break the spine load; overriding it
+  /// here is what lets a spine *create* the array it needs rather than depend
+  /// on the program happening to contain a suitable one. That matters because a
+  /// spine load is the only one-cycle step an integer recurrence has, and thus
+  /// the only way it can realize an II that is not a multiple of a
+  /// multiplication's latency.
+  ///
+  /// Note that this is deliberately the only place the dimension is
+  /// constrained: off a spine, arrays keep the dimensions the generator draws
+  /// for them, and a one-element array remains a perfectly interesting thing
+  /// to generate.
+  static std::optional<std::size_t>
+  discardArrayDimension(std::size_t dimension,
+                        const SpineTypingContext &context) {
+    if (!context.spineLoadArray)
+      return dimension;
+
+    return std::max(dimension, MIN_SPINE_LOAD_DIMENSION);
   }
 
   /// Records, once an array is picked as a spine load, that it must not later
   /// be written anywhere (see 'discardExistingArrayParameter').
   TransferFnArray<ast::ExistingArrayParameter>
   getExistingArrayParameterTransferFns() override;
+
+  /// Records a freshly created array picked as a spine load just like an
+  /// existing one, so it is never written later either.
+  TransferFnArray<ast::ArrayParameter>
+  getFreshArrayParameterTransferFns() override;
 
   /// Marks the array subelement as an assignment target (so a spine-load array
   /// is not chosen to be written) and records the written array function-wide
@@ -343,10 +375,17 @@ public:
       const SpineTypingContext &context) const;
 
 private:
-  /// Weight, relative to the default, given to array reads. Off a spine it
-  /// makes them the encouraged leaf of the freely generated parts of a
-  /// recurrence; on a spine it makes an integer recurrence prefer one-cycle
-  /// loads, which are what let it realize every II exactly.
+  /// Weight, relative to the default, given to array reads off a spine but
+  /// inside a recurrence, where it makes them the encouraged leaf of the freely
+  /// generated parts (which read no scalar variable at all).
+  ///
+  /// Deliberately not applied on a spine: it used to be, back when a spine load
+  /// usually had no array it could legally use and the weight was really
+  /// compensating for how often it was discarded. Now that a spine can create
+  /// the array it loads from, the same weight would make almost every step of
+  /// an integer recurrence a load and leave it with no multiplications at all
+  /// -- which are the very operators the '--sharing' pass this target exists
+  /// for would share. 'SPINE_CONTINUE_WEIGHT' alone is what a spine needs.
   constexpr static std::size_t ARRAY_READ_WEIGHT = 16;
 
   /// Weight, relative to the default, given to reading a recurrence variable

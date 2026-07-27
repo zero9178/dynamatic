@@ -508,6 +508,24 @@ SpineTypeSystem::getExistingArrayParameterTransferFns() {
   };
 }
 
+TransferFnArray<ast::ArrayParameter>
+SpineTypeSystem::getFreshArrayParameterTransferFns() {
+  return {
+      /*element type=*/copyFromInput<ast::ArrayParameter>(),
+      /*dimension=*/copyFromInput<ast::ArrayParameter>(),
+      /*output=*/
+      OutputTransferFn<ast::ArrayParameter, INPUT_DEPENDENCY>(
+          [this](const ast::ArrayParameter &node, SpineTypingContext context) {
+            // A freshly created array a spine loads from must be kept off every
+            // write just like an existing one (see
+            // 'discardExistingArrayParameter').
+            if (context.spineLoadArray)
+              spineLoadArrays.insert(node.getName().str());
+            return context;
+          }),
+  };
+}
+
 TransferFnArray<ast::ArrayAssignmentStatement>
 SpineTypeSystem::getArrayAssignmentStatementTransferFns() {
   return {
@@ -540,11 +558,10 @@ ProbabilityTable<AbstractTypeSystem::ExpressionKey>
 SpineTypeSystem::getExpressionProbabilityTable(
     const SpineTypingContext &context) const {
   ProbabilityTable<ExpressionKey> table;
-  // Inside a recurrence, encourage array reads: on the spine they are the
-  // fine-grained one-cycle operator that lets an integer recurrence hit every
-  // II, and off it they are the encouraged leaf of the freely generated parts
-  // (which read no scalar variable at all).
-  if (!context.recurrenceVariable.empty())
+  // Off a spine but inside a recurrence, encourage array reads: they are the
+  // encouraged leaf of the freely generated parts (which read no scalar
+  // variable at all). See 'ARRAY_READ_WEIGHT' for why a spine is left out.
+  if (!context.recurrenceVariable.empty() && !context.remainingLatency)
     table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
 
   if (!context.remainingLatency || *context.remainingLatency == 0)
