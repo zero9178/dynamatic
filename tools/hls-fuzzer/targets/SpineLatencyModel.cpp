@@ -25,7 +25,7 @@ constexpr static unsigned INDEX_MASK_BITWIDTH = 32;
 
 /// Returns the key of the timing model of the handshake operator that a binary
 /// expression with 'op' and operands of type 'type' lowers to, or none if such
-/// an expression cannot carry a recurrence of 'type'.
+/// an expression cannot carry a spine of 'type'.
 static std::optional<std::string>
 getBinaryTimingModelKey(ast::BinaryExpression::Op op, ast::PrimitiveType type) {
   bool isInteger = type.isInteger();
@@ -57,17 +57,17 @@ getBinaryTimingModelKey(ast::BinaryExpression::Op op, ast::PrimitiveType type) {
     }
   case ast::BinaryExpression::ShiftLeft:
   case ast::BinaryExpression::ShiftRight:
-    // A shift is combinational, so what it costs a recurrence is entirely
-    // decided by its data delay -- and that delay is one of two very different
-    // values depending on something this model cannot see. Buffer placement
+    // A shift is combinational, so what it costs a spine is entirely decided
+    // by its data delay -- and that delay is one of two very different values
+    // depending on something this model cannot see. Buffer placement
     // zeroes the delay of a shift by a *constant* amount (see
     // 'BufferPlacementMILP::addUnitTimingConstraints'), which makes an
     // arbitrarily long chain of such shifts free, while a shift by a computed
     // amount is the costliest integer operator there is. Whether the shift
     // amount ends up constant is decided by the expression generated for the
-    // operand the recurrence does *not* pass through, and by whatever the
+    // operand the spine does *not* pass through, and by whatever the
     // frontend's optimizer folds it into, neither of which is known here. Not
-    // modeling shifts at all keeps them off recurrences and is the only way to
+    // modeling shifts at all keeps them off spines and is the only way to
     // avoid attributing a cost to them that may be wrong by the whole clock
     // period.
     return std::nullopt;
@@ -77,9 +77,9 @@ getBinaryTimingModelKey(ast::BinaryExpression::Op op, ast::PrimitiveType type) {
   case ast::BinaryExpression::LessEqual:
   case ast::BinaryExpression::Equal:
   case ast::BinaryExpression::NotEqual:
-    // A comparison yields an 'int' regardless of its operand type, so a
-    // recurrence passing through one would continue with operators of a
-    // different type than the one it started with.
+    // A comparison yields an 'int' regardless of its operand type, so a spine
+    // passing through one would continue with operators of a different type
+    // than the one it started with.
     return std::nullopt;
   }
   llvm_unreachable("all enum cases handled");
@@ -89,7 +89,7 @@ getBinaryTimingModelKey(ast::BinaryExpression::Op op, ast::PrimitiveType type) {
 /// when operating on 'bitwidth' bits at a clock period of 'targetPeriodNs'.
 /// Returns none if the operator is not characterized for that bitwidth or
 /// period, or if it is combinational but has no characterized data delay: its
-/// cost to a recurrence would then be modeled as nothing at all, which an
+/// cost to a spine would then be modeled as nothing at all, which an
 /// arbitrarily long chain of it would accumulate none of.
 static std::optional<SpineNodeTiming>
 lookupTiming(const TimingDatabase &timingDB, llvm::StringRef key,
@@ -131,7 +131,7 @@ lookupTiming(const TimingDatabase &timingDB, llvm::StringRef key,
 /// Returns the timing of the operator under 'key' like 'lookupTiming', but
 /// reports a fatal error rather than returning none. For the operators the
 /// generator inserts on its own there is no alternative to fall back on: they
-/// are on a recurrence's path whether or not they are characterized, so failing
+/// are on a spine's path whether or not they are characterized, so failing
 /// loudly beats silently modeling them as free.
 static SpineNodeTiming lookupRequiredTiming(const TimingDatabase &timingDB,
                                             llvm::StringRef key,
