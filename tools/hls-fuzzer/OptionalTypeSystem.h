@@ -305,53 +305,56 @@ public:
 private:
   /// Wraps around the existing transfer functions in 'array' to add the ability
   /// of enabling and disabling the sub type system.
+  ///
+  /// The sub type system's transfer functions are written against 'SubContext',
+  /// so each of them is wrapped in one over 'std::optional<SubContext>' that
+  /// projects the enclosing contexts down to it, and that skips it altogether
+  /// while the sub type system is disabled (see 'OpaqueTransferFn::wrap').
   template <typename ASTNode>
   static TransferFnArray<ASTNode>
   wrapTransferFns(TransferFnArray<ASTNode> &&array) {
+    // Unwraps a context of an enabled subtree into the
+    // 'SubTypeSystem::Context' the sub type system accepts.
+    auto unwrap = [](const Context &context) -> const SubContext & {
+      assert(context.has_value() &&
+             "input context being enabled implies the entire sub-tree of "
+             "contexts being enabled");
+      return context.value();
+    };
+
+    // If the input context is enabled, then all transfer functions of the sub
+    // type system are enabled. Otherwise, there is nothing to do except forward
+    // an empty optional -- and the sub type system's transfer function is not
+    // run at all, which is what keeps 'unwrap' from ever being handed a
+    // disabled context.
+    //
+    // Both kinds of transfer function ask for the input context and do the same
+    // with it; they differ only in that an output one is handed the AST node
+    // before its contexts. The context the sub type system's functions are
+    // written against is deduced from 'unwrap'.
     return mapTuples(
         /*mappingFunction=*/
-        [](auto &&element) {
-          // If enabled, unwraps the 'std::optional<typename
-          // SubTypeSystem::Context>' and returns the contained
-          // 'SubTypeSystem::Context'.
-          // This is needed since the sub type system only accepts instances of
-          // 'SubTypeSystem::Context'.
-          auto unwrapFn =
-              [originalTransferFn = std::forward<decltype(element)>(element)](
-                  const auto &arg,
-                  const TypedContextTuple<ASTNode, Context> &contexts)
-              -> Context {
-            assert(contexts.back() && "input context is always present");
-            // If the input context is enabled, then all transfer functions of
-            // the sub type system are enabled.
-            if (!contexts.back()->has_value())
-              // Otherwise, there is nothing to do except forward an empty
-              // optional.
-              return std::nullopt;
-
-            return originalTransferFn.template call<SubContext>(
-                arg, mapTuplesIntoArray(
-                         [](const Context *context) -> const SubContext * {
-                           if (!context)
-                             return nullptr;
-
-                           assert(context->has_value() &&
-                                  "input context being enabled implies the "
-                                  "entire sub-tree of contexts being enabled");
-                           return &context->value();
-                         },
-                         contexts));
-          };
-
+        [&](auto &&element) {
           using T = std::decay_t<decltype(element)>;
           if constexpr (std::is_same_v<T, OpaqueTransferFn<ASTNode>>) {
-            std::vector<std::size_t> indices = element.getInputDependencies();
-            return OpaqueTransferFn<ASTNode>(llvm::identity<Context>{},
-                                             std::move(indices),
-                                             std::move(unwrapFn));
+            return std::move(element).template wrap<Context, INPUT_DEPENDENCY>(
+                [](auto &&wrapped, const Context &input) -> Context {
+                  if (!input)
+                    return std::nullopt;
+
+                  return wrapped();
+                },
+                unwrap);
           } else {
-            return OpaqueOutputTransferFn<ASTNode>(llvm::identity<Context>{},
-                                                   std::move(unwrapFn));
+            return std::move(element).template wrap<Context, INPUT_DEPENDENCY>(
+                [](auto &&wrapped, const ASTNode &,
+                   const Context &input) -> Context {
+                  if (!input)
+                    return std::nullopt;
+
+                  return wrapped();
+                },
+                unwrap);
           }
         },
         /*tuple=*/std::move(array));

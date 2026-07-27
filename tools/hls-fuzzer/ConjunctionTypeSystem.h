@@ -21,6 +21,14 @@ namespace dynamatic::gen {
 /// 'TransferFn' getters combine all transfer functions of the sub-typesystems
 /// into a single transfer function with all dependencies merged.
 ///
+/// The subtype systems are independent in that each one's transfer functions
+/// only ever see its own context. A derived class may nevertheless let one
+/// reach another's, since it is handed the whole tuple: a 'discard*' override
+/// simply reads every sub-context, and a transfer function may be wrapped in
+/// one that does the same (see 'OpaqueTransferFn::wrap' and
+/// 'ExactIITypeSystem'). Either way the crossing runs after every subtype
+/// system has had its say, so it is always ordered last.
+///
 /// It is the responsibility of the caller to ensure that no cyclic dependencies
 /// occur in any transfer function due to the conjunction of type systems.
 template <typename Self, class... SubTypeSystems>
@@ -359,6 +367,20 @@ public:
   }
 
 protected:
+  /// Returns the conjoined 'SubTypeSystem', for a derived class that needs to
+  /// ask one of them a question outside of a transfer function (a 'discard*'
+  /// override, say, which sees every sub-context and may therefore have to
+  /// consult more than one sub type system to answer).
+  template <typename SubTypeSystem>
+  SubTypeSystem &getTypeSystem() {
+    return std::get<SubTypeSystem>(typeSystems);
+  }
+
+  template <typename SubTypeSystem>
+  const SubTypeSystem &getTypeSystem() const {
+    return std::get<SubTypeSystem>(typeSystems);
+  }
+
   /// Calls 'discardCallback' for every typesystem and corresponding context.
   /// Returns true if any of the typesystems discarded the AST node.
   template <typename F>

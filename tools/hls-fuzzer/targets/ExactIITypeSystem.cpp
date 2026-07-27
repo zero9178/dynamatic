@@ -32,7 +32,12 @@ LoopMemoryContext mergeHead(LoopMemoryContext context,
 
 } // namespace
 
-TransferFnArray<ast::Function> RecurrenceTypeSystem::getFunctionTransferFns() {
+//===----------------------------------------------------------------------===//
+// LoopStructureTypeSystem
+//===----------------------------------------------------------------------===//
+
+TransferFnArray<ast::Function>
+LoopStructureTypeSystem::getFunctionTransferFns() {
   return {
       /*return type=*/copyFromInput<ast::Function>(),
       /*statements=*/copyFromInput<ast::Function>(),
@@ -47,7 +52,7 @@ TransferFnArray<ast::Function> RecurrenceTypeSystem::getFunctionTransferFns() {
 }
 
 TransferFnArray<ast::StructuredForStatement>
-RecurrenceTypeSystem::getStructuredForStatementTransferFns() {
+LoopStructureTypeSystem::getStructuredForStatementTransferFns() {
   return {
       /*iteration variable=*/copyFromInput<ast::StructuredForStatement>(),
       // The bounds are evaluated by the loop but are not part of its body: they
@@ -58,22 +63,22 @@ RecurrenceTypeSystem::getStructuredForStatementTransferFns() {
       /*step=*/copyFromInput<ast::StructuredForStatement>(),
       /*body=*/
       TransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
-          [](RecurrenceTypingContext context) {
+          [](LoopStructureTypingContext context) {
             // A loop body starts out treated as innermost, so its assignments
             // become recurrences until (and unless) it nests another loop, and
             // it starts out without a recurrence of its own, which is what
             // forces its first statement to be one.
             context.inLoop = true;
             context.inInnermostLoop = true;
-            context.bodyHasSpine = false;
+            context.bodyHasRecurrence = false;
             return context;
           }),
       /*output=*/
       OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY,
                        ast::StructuredForStatement::BODY>(
           [](const ast::StructuredForStatement &,
-             RecurrenceTypingContext context,
-             const RecurrenceTypingContext &bodyOutput) {
+             LoopStructureTypingContext context,
+             const LoopStructureTypingContext &bodyOutput) {
             // This loop is a nested loop in its enclosing body; from here on
             // the enclosing loop is no longer innermost (see the class comment
             // and 'getStatementListTransferFns', which carries this bit to the
@@ -92,7 +97,7 @@ RecurrenceTypeSystem::getStructuredForStatementTransferFns() {
 }
 
 TransferFnArray<ast::StatementList>
-RecurrenceTypeSystem::getStatementListTransferFns() {
+LoopStructureTypeSystem::getStatementListTransferFns() {
   return {
       // The list is right-recursive -- STATEMENT holds the head statement,
       // STATEMENT_LIST the rest -- and the generator emits it top-down: the
@@ -113,14 +118,14 @@ RecurrenceTypeSystem::getStatementListTransferFns() {
       /*statement list=*/
       TransferFn<ast::StatementList, INPUT_DEPENDENCY,
                  ast::StatementList::STATEMENT>(
-          [](RecurrenceTypingContext context,
-             const RecurrenceTypingContext &headOutput,
+          [](LoopStructureTypingContext context,
+             const LoopStructureTypingContext &headOutput,
              const ast::Statement &) {
             context.inInnermostLoop = headOutput.inInnermostLoop;
             // Whether the body already has its recurrence is threaded the same
             // way, so only the statements up to the first one are constrained
             // (see 'discardArrayAssignmentStatement').
-            context.bodyHasSpine = headOutput.bodyHasSpine;
+            context.bodyHasRecurrence = headOutput.bodyHasRecurrence;
             // Everything the head created is in scope for the statements after
             // it.
             context.recurrenceVariables = headOutput.recurrenceVariables;
@@ -136,39 +141,22 @@ RecurrenceTypeSystem::getStatementListTransferFns() {
 }
 
 TransferFnArray<ast::ScalarAssignmentStatement>
-RecurrenceTypeSystem::getScalarAssignmentStatementTransferFns() {
+LoopStructureTypeSystem::getScalarAssignmentStatementTransferFns() {
   return {
       /*target=*/
       TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
-          [](RecurrenceTypingContext context) {
+          [](LoopStructureTypingContext context) {
             context.isLoopAssignmentTarget = context.inInnermostLoop;
             return context;
           }),
-      /*value=*/
-      TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY,
-                 ast::ScalarAssignmentStatement::TARGET>(
-          [this](RecurrenceTypingContext context,
-                 const RecurrenceTypingContext &,
-                 const ast::ScalarParameter &target) {
-            // Note that depending on the target forces it to be generated
-            // before the value, which is what makes its name and type available
-            // here. Top-level assignments (not in an innermost loop) are freely
-            // generated straight-line code.
-            if (!context.inInnermostLoop)
-              return context;
-
-            // The spine grown from here closes back on the target, which is
-            // what makes the assignment a recurrence (see
-            // 'discardSpineEndingIn').
-            context.recurrenceVariable = target.getName().str();
-            return startSpine(
-                std::move(context),
-                llvm::cast<ast::PrimitiveType>(target.getDataType()), targetII);
-          }),
+      // Note that the value is deliberately generated with the statement's own
+      // input context: turning it into a spine is 'ExactIITypeSystem's job, and
+      // it does so by wrapping this very transfer function.
+      /*value=*/copyFromInput<ast::ScalarAssignmentStatement>(),
       /*output=*/
       OutputTransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY>(
           [this](const ast::ScalarAssignmentStatement &node,
-                 RecurrenceTypingContext context) {
+                 LoopStructureTypingContext context) {
             // Record the recurrence variable so it can be kept alive after the
             // loop (see 'getExistingScalarParameterProbabilityTable'), and note
             // that the body now has the recurrence its other statements were
@@ -176,30 +164,16 @@ RecurrenceTypeSystem::getScalarAssignmentStatementTransferFns() {
             if (!context.inInnermostLoop)
               return context;
 
-            context.bodyHasSpine = true;
+            context.bodyHasRecurrence = true;
             return trackRecurrenceVariable(std::move(context),
                                            node.getVariable());
           }),
   };
 }
 
-ProbabilityTable<AbstractTypeSystem::ExpressionKey>
-RecurrenceTypeSystem::getExpressionProbabilityTable(
-    const RecurrenceTypingContext &context) const {
-  ProbabilityTable<ExpressionKey> table =
-      Spine::getExpressionProbabilityTable(context);
-  // Off a spine but inside a recurrence, encourage array reads: they are the
-  // encouraged leaf of the freely generated parts (which read no scalar
-  // variable at all). See 'ARRAY_READ_WEIGHT' for why a spine is left out.
-  if (!context.recurrenceVariable.empty() && !context.remainingLatency)
-    table[ast::ArrayReadExpression::Tag{}] *= ARRAY_READ_WEIGHT;
-
-  return table;
-}
-
 ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
-RecurrenceTypeSystem::getExistingScalarParameterProbabilityTable(
-    const RecurrenceTypingContext &context) {
+LoopStructureTypeSystem::getExistingScalarParameterProbabilityTable(
+    const LoopStructureTypingContext &context) {
   ProbabilityTable<ExistingScalarParameterKey> table;
   // Outside of any loop (a top-level statement or the return value), strongly
   // prefer reading the recurrence variables in scope so their loops stay alive.
@@ -207,6 +181,73 @@ RecurrenceTypeSystem::getExistingScalarParameterProbabilityTable(
     for (const auto &entry : context.recurrenceVariables)
       table[entry.first] = USE_AFTER_LOOP_WEIGHT;
   return table;
+}
+
+//===----------------------------------------------------------------------===//
+// ExactIITypeSystem
+//===----------------------------------------------------------------------===//
+
+bool ExactIITypeSystem::discardScalarType(const ast::ScalarType &scalarType,
+                                          const Context &context) {
+  if (ConjunctionTypeSystemBase::discardScalarType(scalarType, context))
+    return true;
+
+  const auto *primitive = llvm::dyn_cast<ast::PrimitiveType>(scalarType);
+  if (!primitive ||
+      !std::get<LoopStructureTypingContext>(context).isLoopAssignmentTarget)
+    return false;
+
+  // The assignment must be able to get a recurrence off the ground out of the
+  // operators of its target's own type. This is a far cry from proving the II
+  // exactly realizable.
+  return !getTypeSystem<SpineTypeSystem>().canGrowSpine(
+      *primitive, targetII, getLoopMuxDelayNs(*primitive));
+}
+
+TransferFnArray<ast::ScalarAssignmentStatement>
+ExactIITypeSystem::getScalarAssignmentStatementTransferFns() {
+  constexpr std::size_t TARGET = ast::ScalarAssignmentStatement::TARGET;
+  constexpr std::size_t VALUE = ast::ScalarAssignmentStatement::VALUE;
+
+  TransferFnArray<ast::ScalarAssignmentStatement> transferFns =
+      ConjunctionTypeSystemBase::getScalarAssignmentStatementTransferFns();
+
+  // Both sub type systems have already had their say about the value: the loop
+  // structure has decided whether the assignment sits in a loop that is still
+  // innermost, and the spine has produced its own (still empty) state. All that
+  // is left is to hand the one to the other, which neither of them could do on
+  // its own as a transfer function only ever sees its own context.
+  //
+  // The spine is pinned to the target, so the target has to be generated before
+  // the value; no sub type system depends on it, so the dependency is declared
+  // here.
+  std::get<VALUE>(transferFns) =
+      std::move(std::get<VALUE>(transferFns))
+          .wrap<Context, TARGET>(
+              [this](auto &&wrapped, const Context &,
+                     const ast::ScalarParameter &target) {
+                Context context = wrapped();
+                // Top-level assignments (not in an innermost loop) are freely
+                // generated straight-line code.
+                if (!std::get<LoopStructureTypingContext>(context)
+                         .inInnermostLoop)
+                  return context;
+
+                auto type = llvm::cast<ast::PrimitiveType>(
+                    target.getDataType());
+                // Pinning the spine to the assignment's own target is what
+                // closes the loop-carried dependency, and therefore what makes
+                // this a recurrence rather than merely a long expression.
+                SpineTypingContext &spine =
+                    std::get<SpineTypingContext>(context);
+                spine = SpineTypeSystem::startSpine(
+                    std::move(spine), type, targetII,
+                    /*terminal=*/target.getName(),
+                    /*initialDelayNs=*/getLoopMuxDelayNs(type));
+                return context;
+              });
+
+  return transferFns;
 }
 
 TransferFnArray<ast::StructuredForStatement>

@@ -8,7 +8,9 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/FunctionExtras.h"
 
+#include <algorithm>
 #include <any>
+#include <vector>
 
 namespace dynamatic::gen {
 
@@ -325,6 +327,42 @@ using TypedContextTuple =
     std::array<const TypingContext *,
                std::tuple_size_v<typename ASTNode::SubElements> + 1>;
 
+/// Context a 'Projection' handed to 'OpaqueTransferFn::wrap' projects a
+/// 'TypingContext' down to, i.e. the one the wrapped transfer function was
+/// built for. Deducing it from the projection is what keeps it from having to
+/// be spelled out at every call site.
+template <typename TypingContext, typename Projection>
+using ProjectedContext = std::remove_const_t<std::remove_reference_t<
+    decltype(std::declval<const Projection &>()(
+        std::declval<const TypingContext &>()))>>;
+
+namespace detail {
+
+/// Returns, as a tuple, the arguments the calling convention of 'TransferFn'
+/// passes for the dependency 'index' (see that class): the input context for
+/// 'INPUT_DEPENDENCY', and otherwise the subelement's output context followed
+/// by its AST node -- as a pointer and an optional if the dependency is weak,
+/// so that a subelement which has not been generated can be told apart.
+///
+/// The optionals are unwrapped for a non-weak dependency, which assumes that
+/// the required contexts and subelements have already been generated.
+template <std::size_t index, typename ASTNode, typename TypingContext>
+auto getDependencyArguments(
+    const SubElementsTuple<ASTNode> &subElements,
+    const TypedContextTuple<ASTNode, TypingContext> &contexts) {
+  if constexpr (index == INPUT_DEPENDENCY) {
+    return std::forward_as_tuple(*contexts.back());
+  } else if constexpr (isWeak(index)) {
+    return std::make_tuple(std::get<unwrapWeak(index)>(contexts),
+                           std::cref(std::get<unwrapWeak(index)>(subElements)));
+  } else {
+    return std::forward_as_tuple(*std::get<index>(contexts),
+                                 *std::get<index>(subElements));
+  }
+}
+
+} // namespace detail
+
 /// Opaque-wrapper over 'TransferFn' that can be constructed from any instance
 /// of 'TransferFn' with the same 'ASTNode'.
 /// Users should construct 'TransferFn' instances instead.
@@ -355,28 +393,11 @@ public:
                 const TypedContextTuple<ASTNode, TypingContext> &contexts)
                 -> TypingContext {
               // Construct a tuple of all arguments that 'dep' should be called
-              // with.
-              // This mainly uses 'inputIndices' to index into 'subElements' and
-              // 'contexts'.
-              // The logic here simply unwraps the optionals: It assumes that
-              // the required contexts and subelements have already been
-              // generated.
-              auto argTuple = std::tuple_cat([&](auto &&integral) {
-                constexpr std::size_t index = decltype(integral){};
-                if constexpr (index == INPUT_DEPENDENCY) {
-                  // Input context.
-                  return std::forward_as_tuple(*contexts.back());
-                } else if constexpr (isWeak(index)) {
-                  // Subelement context + ASTNode.
-                  return std::make_tuple(
-                      std::get<unwrapWeak(index)>(contexts),
-                      std::cref(std::get<unwrapWeak(index)>(subElements)));
-                } else {
-                  // Subelement context + ASTNode.
-                  return std::forward_as_tuple(*std::get<index>(contexts),
-                                               *std::get<index>(subElements));
-                }
-              }(std::integral_constant<std::size_t, inputIndices>{})...);
+              // with, which 'inputIndices' is what indexes into 'subElements'
+              // and 'contexts' for.
+              auto argTuple = std::tuple_cat(
+                  detail::getDependencyArguments<inputIndices, ASTNode>(
+                      subElements, contexts)...);
 
               return std::apply(dep, std::move(argTuple));
             }) {}
@@ -417,6 +438,82 @@ public:
     return std::visit(
         [](auto &&value) -> llvm::ArrayRef<std::size_t> { return value; },
         inputIndices);
+  }
+
+  /// Returns an 'OpaqueTransferFn' over 'TypingContext' that runs 'f' in place
+  /// of this one, handing this one to it so that it can run it and adjust or
+  /// reinterpret what it computed.
+  ///
+  /// This is what reusing a transfer function written against a *different*
+  /// typing context is done with (see 'OptionalTypeSystem', which projects an
+  /// enclosing context down to the one the wrapped function expects), and
+  /// equally what post-processing the result of one is done with (see
+  /// 'ExactIITypeSystem', which lets one sub type system's decision reach
+  /// another's part of a conjunction's context).
+  ///
+  /// 'f' is called as
+  ///
+  ///   TypingContext(Wrapped wrapped, const Dependency &...)
+  ///
+  /// where the dependency arguments are exactly the ones 'TransferFn' passes
+  /// for 'extraDependencies' (see that class): the input context for
+  /// 'INPUT_DEPENDENCY', and otherwise a subelement's output context followed
+  /// by its AST node. 'wrapped' is a callable taking no arguments and returning
+  /// the context this transfer function computes; note that it is deliberately
+  /// *not* called for 'f', which may skip it entirely (as 'OptionalTypeSystem'
+  /// does when the sub type system is disabled and the wrapped function must
+  /// not run at all).
+  ///
+  /// 'projection' maps a 'const TypingContext &' to a reference to the context
+  /// the wrapped function was built for, and only has to be passed when the two
+  /// types differ; it defaults to the identity, and its return type is what
+  /// tells 'wrapped' which context to produce. Returning a reference is what
+  /// makes it a projection rather than a conversion: the wrapped function is
+  /// handed part of a context that outlives it, never a temporary. It is only
+  /// ever called on a context that has been computed.
+  ///
+  /// 'extraDependencies' are unioned into this transfer function's own, for a
+  /// wrapper that needs subelements the wrapped function did not ask for. Like
+  /// any dependency they are thereby also forced to be generated first.
+  template <typename TypingContext, std::size_t... extraDependencies,
+            typename F,
+            typename Projection = llvm::identity<TypingContext>>
+  OpaqueTransferFn wrap(F f, Projection projection = {}) && {
+    using SubContext = ProjectedContext<TypingContext, Projection>;
+
+    llvm::ArrayRef<std::size_t> own = getInputDependencies();
+    std::vector<std::size_t> indices(own.begin(), own.end());
+    constexpr std::array<std::size_t, sizeof...(extraDependencies)> extra{
+        extraDependencies...};
+    indices.insert(indices.end(), extra.begin(), extra.end());
+    // Remove duplicates, like 'ConjunctionTypeSystemBase' does when it merges
+    // the dependencies of several transfer functions.
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+
+    return OpaqueTransferFn(
+        llvm::identity<TypingContext>{}, std::move(indices),
+        [wrapped = std::move(*this), f = std::move(f),
+         projection = std::move(projection)](
+            const SubElementsTuple<ASTNode> &subElements,
+            const TypedContextTuple<ASTNode, TypingContext> &contexts)
+            -> TypingContext {
+          auto callWrapped = [&] {
+            return wrapped.template call<SubContext>(
+                subElements,
+                mapTuplesIntoArray(
+                    [&](const TypingContext *context) -> const SubContext * {
+                      return context ? &projection(*context) : nullptr;
+                    },
+                    contexts));
+          };
+
+          return std::apply(
+              f, std::tuple_cat(
+                     std::forward_as_tuple(callWrapped),
+                     detail::getDependencyArguments<extraDependencies, ASTNode>(
+                         subElements, contexts)...));
+        });
   }
 
   /// Calculates the context from the currently calculated subelements and
@@ -576,6 +673,49 @@ public:
   OpaqueContext operator()(const ASTNode &astNode,
                            const ContextTuple<ASTNode> &contexts) const {
     return computationFn(astNode, contexts);
+  }
+
+  /// Returns an 'OpaqueOutputTransferFn' over 'TypingContext' that runs 'f' in
+  /// place of this one, handing this one to it. See 'OpaqueTransferFn::wrap',
+  /// which this mirrors.
+  ///
+  /// 'f' is called as
+  ///
+  ///   TypingContext(Wrapped wrapped, const ASTNode &,
+  ///                 const TypingContext &...)
+  ///
+  /// which is 'OutputTransferFn's convention with 'wrapped' put in front: the
+  /// fully constructed AST node, then one output context per entry of
+  /// 'extraDependencies', with 'INPUT_DEPENDENCY' naming the input context.
+  template <typename TypingContext, std::size_t... extraDependencies,
+            typename F,
+            typename Projection = llvm::identity<TypingContext>>
+  OpaqueOutputTransferFn wrap(F f, Projection projection = {}) && {
+    using SubContext = ProjectedContext<TypingContext, Projection>;
+
+    return OpaqueOutputTransferFn(
+        llvm::identity<TypingContext>{},
+        [wrapped = std::move(*this), f = std::move(f),
+         projection = std::move(projection)](
+            const ASTNode &astNode,
+            const TypedContextTuple<ASTNode, TypingContext> &contexts)
+            -> TypingContext {
+          auto callWrapped = [&] {
+            return wrapped.template call<SubContext>(
+                astNode,
+                mapTuplesIntoArray(
+                    [&](const TypingContext *context) -> const SubContext * {
+                      return context ? &projection(*context) : nullptr;
+                    },
+                    contexts));
+          };
+
+          // Like 'OutputTransferFn', an output transfer function is handed
+          // output contexts only, 'INPUT_DEPENDENCY' clamping to the input one.
+          return f(callWrapped, astNode,
+                   *contexts[std::min(extraDependencies,
+                                      contexts.size() - 1)]...);
+        });
   }
 
   /// More type-safe variant of the call operator that accepts and returns

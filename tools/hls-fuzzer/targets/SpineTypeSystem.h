@@ -12,12 +12,11 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <type_traits>
 
 namespace dynamatic::gen {
 
-/// State a 'SpineTypeSystem' keeps about the spine it is growing. A type
-/// system deriving from it must derive its own typing context from this.
+/// Typing context of the 'SpineTypeSystem', i.e. the state it keeps about the
+/// spine it is growing.
 struct SpineTypingContext {
   /// Type every operator on the spine operates on, set for as long as an AST
   /// node within a spine expression is being generated (on the spine or off
@@ -48,6 +47,11 @@ struct SpineTypingContext {
   /// keeps written arrays and spine-load arrays disjoint (see
   /// 'discardExistingArrayParameter').
   bool isArrayAssignmentTarget = false;
+  /// Name of the variable the spine must end in, or empty if the spine may end
+  /// in whatever the generator draws. Set for as long as an AST node within a
+  /// *pinned* spine expression is being generated, on the spine or off it (see
+  /// 'SpineTypeSystem::startSpine').
+  std::string terminal;
 };
 
 /// Type system growing a *spine* through an expression: a path from the
@@ -56,10 +60,22 @@ struct SpineTypingContext {
 ///
 /// The context carries the latency still to be covered between an expression
 /// and that leaf; each operator on the spine subtracts what it costs (looked up
-/// in 'SpineLatencyModel') from it, and the leaf is what ends the spine. What
-/// that leaf may be is up to the deriving type system, which is what a spine is
-/// grown *for* (see 'discardSpineEndingIn'): on its own a spine is merely an
-/// expression of a prescribed latency.
+/// in 'SpineLatencyModel') from it, and the leaf is what ends the spine.
+///
+/// A spine may be *pinned* to a terminal: the name of the variable it has to
+/// end in (see 'startSpine'). A pinned spine expression then depends on exactly
+/// one variable -- the terminal, read once, at the spine's leaf -- which is
+/// what makes it usable as a self-contained dependency of a known length, a
+/// loop-carried recurrence being the reason this type system exists. Everything
+/// hanging off a pinned spine therefore reads no scalar variable at all, array
+/// reads taking their place. An unpinned spine promises only the latency and
+/// ends in whatever the generator draws.
+///
+/// Nothing here knows what a spine is grown *for*: where spines start, what
+/// they close through and what their terminal is are all decided by whoever
+/// this type system is conjoined with (see 'ExactIITypeSystem', which starts
+/// one for every scalar assignment in an innermost loop and pins it to the
+/// assignment's own target).
 ///
 /// The latency comes from two sources, and the spine accounts for both (see
 /// 'advance'):
@@ -107,8 +123,9 @@ struct SpineTypingContext {
 /// latency.
 ///
 /// Everything that hangs off the spine (the other operand of each of its
-/// operators) stays a freely generated expression, so programs keep their
-/// diversity: only one path through each expression is prescribed. Because a
+/// operators) stays a freely generated expression -- bar the scalar reads a
+/// pinned spine rules out -- so programs keep their diversity: only one path
+/// through each expression is prescribed. Because a
 /// spine may need to be deeper than an expression would otherwise be allowed to
 /// grow, the depth of everything hanging off it is limited separately (see the
 /// constructor's 'maxOffSpineDepth'), which is what keeps a program's size
@@ -116,8 +133,8 @@ struct SpineTypingContext {
 ///
 /// Delay is only accounted for along the spine itself: the combinational paths
 /// walked are the spine's own operators plus whatever comes with them (the
-/// masking of an array index on it, and whatever the deriving type system adds
-/// through 'getInitialSpineDelayNs'). Delay elsewhere in the circuit is not
+/// masking of an array index on it, and whatever the caller closes the spine
+/// through, see 'startSpine'). Delay elsewhere in the circuit is not
 /// modeled, which is sound as long as buffer placement prefers to cut a path
 /// that is not on a spine -- it can do so without costing any loop throughput,
 /// whereas cutting a spine costs the very initiation interval it is optimizing.
@@ -126,21 +143,9 @@ struct SpineTypingContext {
 /// delays are looked up at the bitwidths the C program declares even though
 /// '--handshake-optimize-bitwidths' may narrow an operator (and thereby speed
 /// it up) before buffer placement sees it.
-template <typename TypingContext, typename Self>
-class SpineTypeSystem : public TypeSystem<TypingContext, Self> {
-  static_assert(std::is_base_of_v<SpineTypingContext, TypingContext>,
-                "a spine type system's context must carry the spine's state");
-
+class SpineTypeSystem final
+    : public TypeSystem<SpineTypingContext, SpineTypeSystem> {
 public:
-  using Super = TypeSystem<TypingContext, Self>;
-
-  template <typename ASTNode, std::size_t... inputIndices>
-  using TransferFn = gen::TransferFn<TypingContext, ASTNode, inputIndices...>;
-
-  template <typename ASTNode, std::size_t... inputIndices>
-  using OutputTransferFn =
-      gen::OutputTransferFn<TypingContext, ASTNode, inputIndices...>;
-
   /// Constructs a type system growing spines out of the operators the timing
   /// models in 'latencies' describe.
   ///
@@ -163,41 +168,14 @@ public:
            "characterized for");
   }
 
-  // Hooks a deriving type system implements to say what a spine is grown for.
-  // Both decide what the spine's leaf -- the node that ends it -- may be, which
-  // is the one thing this type system deliberately leaves open: on its own it
-  // grows an expression of a prescribed latency and does not care what that
-  // expression reads at the bottom.
-
-  /// Returns whether the spine 'context' is on may *not* end in a read of
-  /// 'parameter'. The default accepts any variable.
-  static bool discardSpineEndingIn(const ast::ScalarParameter &,
-                                   const TypingContext &) {
-    return false;
-  }
-
-  /// Returns whether the spine 'context' is on may *not* end in a constant
-  /// rather than in a variable read. The default accepts one; a type system
-  /// whose spine has to *reach* a specific value does not.
-  static bool discardSpineEndingInConstant(const TypingContext &) {
-    return false;
-  }
-
-  /// Returns the combinational delay, in nanoseconds, a spine of 'type' starts
-  /// out with, i.e. the delay of whatever already sits on the path its root
-  /// drives. The default is none; a type system whose spine closes through an
-  /// operator of its own reports that operator's delay here.
-  static double getInitialSpineDelayNs(const SpineLatencyModel &,
-                                       ast::PrimitiveType) {
-    return 0.0;
-  }
-
   /// Returns whether a spine of 'latency' cycles can be grown out of a value of
   /// 'type' at all, i.e. whether some modeled operator of that type may follow
-  /// the spine's root. This is a far cry from proving the latency exactly
+  /// the spine's root, given that 'initialDelayNs' already sits on the path
+  /// that root drives. This is a far cry from proving the latency exactly
   /// realizable.
-  bool canGrowSpine(ast::PrimitiveType type, std::size_t latency) const {
-    SpineState state = getInitialSpineState(type, latency);
+  bool canGrowSpine(ast::PrimitiveType type, std::size_t latency,
+                    double initialDelayNs) const {
+    SpineState state{latency, initialDelayNs};
     for (ast::BinaryExpression::Op op : enumRange<ast::BinaryExpression::Op>())
       if (advance(state, latencies.getBinaryTiming(op, type)))
         return true;
@@ -210,17 +188,29 @@ public:
   /// 'type'. The expression generated with the returned context is the spine's
   /// root; every operator between it and the spine's leaf is one this type
   /// system has attributed a cost to.
-  TypingContext startSpine(TypingContext context, ast::PrimitiveType type,
-                           std::size_t latency) const {
-    SpineState state = getInitialSpineState(type, latency);
+  ///
+  /// 'terminal' pins the spine: it names the variable the spine must end in,
+  /// and is what makes the expression depend on exactly that one variable (see
+  /// the class comment). Pass an empty name to leave the spine unpinned, in
+  /// which case it may end in whatever the generator draws.
+  ///
+  /// 'initialDelayNs' is the combinational delay already on the path the
+  /// spine's root drives, i.e. of whatever the caller closes the spine through.
+  /// It is charged to the spine like the delay of any operator on it.
+  static SpineTypingContext startSpine(SpineTypingContext context,
+                                       ast::PrimitiveType type,
+                                       std::size_t latency,
+                                       llvm::StringRef terminal,
+                                       double initialDelayNs) {
     context.spineType = type;
-    context.remainingLatency = state.remainingLatency;
-    context.spineDelayNs = state.delayNs;
+    context.remainingLatency = latency;
+    context.spineDelayNs = initialDelayNs;
+    context.terminal = terminal.str();
     return context;
   }
 
   bool discardScalarType(const ast::ScalarType &scalarType,
-                         const TypingContext &context) const {
+                         const SpineTypingContext &context) const {
     const auto *primitive = llvm::dyn_cast<ast::PrimitiveType>(scalarType);
     if (!primitive)
       return false;
@@ -251,7 +241,7 @@ public:
   }
 
   bool discardBinaryExpression(ast::BinaryExpression::Op op,
-                               const TypingContext &context) const {
+                               const SpineTypingContext &context) const {
     if (!context.remainingLatency)
       return isOffSpineDepthExhausted(context);
 
@@ -264,7 +254,7 @@ public:
   /// 'components.json', and '!' is a comparison against zero whose result is an
   /// 'int' regardless of the spine's type.
   bool discardUnaryExpression(ast::UnaryExpression::Op,
-                              const TypingContext &context) const {
+                              const SpineTypingContext &context) const {
     if (context.remainingLatency)
       return true;
 
@@ -274,14 +264,14 @@ public:
   /// Discards cast expressions on a spine: a cast changes the type of its
   /// sub-expression, which would make the operators above it operate on a
   /// different type than the spine's and thus have a different latency.
-  bool discardCastExpression(const TypingContext &context) const {
+  bool discardCastExpression(const SpineTypingContext &context) const {
     if (context.remainingLatency)
       return true;
 
     return isOffSpineDepthExhausted(context);
   }
 
-  bool discardConditionalExpression(const TypingContext &context) const {
+  bool discardConditionalExpression(const SpineTypingContext &context) const {
     if (!context.remainingLatency)
       return isOffSpineDepthExhausted(context);
 
@@ -292,7 +282,7 @@ public:
                     latencies.getSelectTiming(*context.spineType));
   }
 
-  bool discardArrayReadExpression(const TypingContext &context) const {
+  bool discardArrayReadExpression(const SpineTypingContext &context) const {
     if (!context.remainingLatency)
       return isOffSpineDepthExhausted(context);
 
@@ -304,27 +294,48 @@ public:
   // Note that these two are not 'const' as their default implementations in the
   // base class are not either.
 
-  std::optional<ast::Constant> discardConstant(const ast::Constant &constant,
-                                               const TypingContext &context) {
-    if (context.remainingLatency &&
-        self().discardSpineEndingInConstant(context))
+  /// Discards a constant on a pinned spine: such a spine has to *reach* its
+  /// terminal, so it may only end in a read of it.
+  std::optional<ast::Constant>
+  discardConstant(const ast::Constant &constant,
+                  const SpineTypingContext &context) {
+    if (context.remainingLatency && !context.terminal.empty())
       return std::nullopt;
 
     return Super::discardConstant(constant, context);
   }
 
+  /// Keeps a pinned spine expression dependent on its terminal and on nothing
+  /// else (see the class comment).
   bool discardExistingScalarParameter(const ast::ScalarParameter &parameter,
-                                      const TypingContext &context) {
+                                      const SpineTypingContext &context) {
     if (Super::discardExistingScalarParameter(parameter, context))
       return true;
 
-    if (context.remainingLatency)
-      // Reading a variable is what ends a spine, and (unlike a previous
-      // incarnation) it may end at any remaining latency: ending early merely
-      // leaves the spine short of the wanted latency.
-      return self().discardSpineEndingIn(parameter, context);
+    if (context.terminal.empty())
+      // An unpinned spine expression may read whatever it likes; reading a
+      // variable simply ends the spine.
+      return false;
 
-    return false;
+    if (context.remainingLatency)
+      // On the spine, reading the terminal is what ends it, and it may end at
+      // any remaining latency: ending early merely leaves the spine short of
+      // the wanted latency.
+      return parameter.getName() != context.terminal;
+
+    // Off the spine but inside a pinned spine expression: read no scalar
+    // variable at all. The terminal would form a second, shorter path to
+    // itself, and any other variable would make the expression depend on more
+    // than the one variable it promises to.
+    return true;
+  }
+
+  /// Discards fresh variables anywhere within a pinned spine expression: the
+  /// spine's leaf must read the (necessarily already existing) terminal, and
+  /// the freely generated parts read no scalar variable at all.
+  static bool
+  discardFreshScalarParameter(const SpineTypingContext &context) {
+    return !context.terminal.empty();
   }
 
   /// Minimum number of elements of an array a spine loads from. The spine is
@@ -346,7 +357,7 @@ public:
   ///   write is; a larger, unmodeled LSQ load latency would let the spine
   ///   overshoot its prescribed latency (see 'SpineLatencyModel').
   bool discardExistingArrayParameter(const ast::ArrayParameter &parameter,
-                                     const TypingContext &context) {
+                                     const SpineTypingContext &context) {
     std::string name = parameter.getName().str();
     if (context.spineLoadArray &&
         (parameter.getDimension() < MIN_SPINE_LOAD_DIMENSION ||
@@ -373,7 +384,8 @@ public:
   /// for them, and a one-element array remains a perfectly interesting thing to
   /// generate.
   static std::optional<std::size_t>
-  discardArrayDimension(std::size_t dimension, const TypingContext &context) {
+  discardArrayDimension(std::size_t dimension,
+                        const SpineTypingContext &context) {
     if (!context.spineLoadArray)
       return dimension;
 
@@ -388,7 +400,7 @@ public:
         /*output=*/
         OutputTransferFn<ast::ExistingArrayParameter, INPUT_DEPENDENCY>(
             [this](const ast::ExistingArrayParameter &node,
-                   TypingContext context) {
+                   SpineTypingContext context) {
               if (context.spineLoadArray)
                 spineLoadArrays.insert(node.getName().str());
               return context;
@@ -405,7 +417,8 @@ public:
         /*dimension=*/copyFromInput<ast::ArrayParameter>(),
         /*output=*/
         OutputTransferFn<ast::ArrayParameter, INPUT_DEPENDENCY>(
-            [this](const ast::ArrayParameter &node, TypingContext context) {
+            [this](const ast::ArrayParameter &node,
+                   SpineTypingContext context) {
               if (context.spineLoadArray)
                 spineLoadArrays.insert(node.getName().str());
               return context;
@@ -421,7 +434,7 @@ public:
     return {
         /*array parameter=*/
         TransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
-            [](TypingContext context) {
+            [](SpineTypingContext context) {
               // The array being selected is a write target: keep it off any
               // spine.
               context.isArrayAssignmentTarget = true;
@@ -435,7 +448,7 @@ public:
         /*output=*/
         OutputTransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
             [this](const ast::ArrayAssignmentStatement &node,
-                   TypingContext context) {
+                   SpineTypingContext context) {
               // Record the written array function-wide, so no spine ever loads
               // from it (a spine load must stay on a memory controller).
               writtenArrays.insert(node.getArrayParameter().str());
@@ -452,7 +465,7 @@ public:
 
     auto operandTransferFn = [&](bool carriesSpine) {
       return TransferFn<ast::BinaryExpression, INPUT_DEPENDENCY>(
-          [this, op, carriesSpine](TypingContext context) {
+          [this, op, carriesSpine](SpineTypingContext context) {
             std::optional<SpineState> state;
             if (context.remainingLatency && carriesSpine)
               // The operator is known to be usable here: an expression on a
@@ -479,7 +492,7 @@ public:
         // so the operand is always the root of a freely generated expression.
         /*operand=*/
         TransferFn<ast::UnaryExpression, INPUT_DEPENDENCY>(
-            [](TypingContext context) {
+            [](SpineTypingContext context) {
               return descend(std::move(context), /*state=*/std::nullopt);
             }),
         /*output=*/copyInputToOutput<ast::UnaryExpression>(),
@@ -493,7 +506,7 @@ public:
         // so the operand is always the root of a freely generated expression.
         /*operand=*/
         TransferFn<ast::CastExpression, INPUT_DEPENDENCY>(
-            [](TypingContext context) {
+            [](SpineTypingContext context) {
               return descend(std::move(context), /*state=*/std::nullopt);
             }),
         /*output=*/copyInputToOutput<ast::CastExpression>(),
@@ -509,7 +522,7 @@ public:
 
     auto valueTransferFn = [&](bool carriesSpine) {
       return TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
-          [this, carriesSpine](TypingContext context) {
+          [this, carriesSpine](SpineTypingContext context) {
             std::optional<SpineState> state;
             if (context.remainingLatency && carriesSpine)
               state = advance(getSpineState(context),
@@ -522,7 +535,7 @@ public:
     return {
         /*condition=*/
         TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
-            [](TypingContext context) {
+            [](SpineTypingContext context) {
               return descend(std::move(context), /*state=*/std::nullopt);
             }),
         /*true value=*/valueTransferFn(spineIntoTrueVal),
@@ -537,7 +550,7 @@ public:
     return {
         /*array parameter=*/
         TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
-            [](TypingContext context) {
+            [](SpineTypingContext context) {
               // The array itself hangs off the spine. If the read is on the
               // spine (its index carries it) the loaded value flows up the
               // spine, so its element type must match the spine's.
@@ -548,7 +561,7 @@ public:
             }),
         /*index=*/
         TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
-            [this](TypingContext context) {
+            [this](SpineTypingContext context) {
               std::optional<SpineState> state;
               if (context.remainingLatency)
                 // A spine only ever reaches an index if it is of integer type,
@@ -571,8 +584,15 @@ public:
   /// pipelined ones are preferred over the combinational ones, which have to be
   /// repeated to be worth a cycle (see 'SPINE_PIPELINED_WEIGHT').
   ProbabilityTable<AbstractTypeSystem::ExpressionKey>
-  getExpressionProbabilityTable(const TypingContext &context) const {
+  getExpressionProbabilityTable(const SpineTypingContext &context) const {
     ProbabilityTable<AbstractTypeSystem::ExpressionKey> table;
+    // Off a spine but inside a pinned spine expression, encourage array reads:
+    // they are the encouraged leaf of the freely generated parts, which read no
+    // scalar variable at all (see 'discardExistingScalarParameter' and
+    // 'ARRAY_READ_WEIGHT').
+    if (!context.terminal.empty() && !context.remainingLatency)
+      table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
+
     if (!context.remainingLatency || *context.remainingLatency == 0)
       return table;
 
@@ -605,26 +625,26 @@ public:
   }
 
 protected:
-  // The base class is dependent, so its transfer function helpers would have to
-  // be spelled 'Super::template copyFromInput<...>()' at every use. These
-  // forward to them so the uses below can read like they do everywhere else.
-
-  template <typename ASTNode>
-  static auto copyFromInput() {
-    return Super::template copyFromInput<ASTNode>();
-  }
-
-  template <typename ASTNode>
-  static auto copyInputToOutput() {
-    return Super::template copyInputToOutput<ASTNode>();
-  }
-
   /// Returns whether an expression off a spine has grown as deep as it may.
-  bool isOffSpineDepthExhausted(const TypingContext &context) const {
+  bool isOffSpineDepthExhausted(const SpineTypingContext &context) const {
     return context.offSpineDepth >= maxOffSpineDepth;
   }
 
 private:
+  /// Weight, relative to the default, given to array reads off a spine but
+  /// inside a pinned spine expression, where it makes them the encouraged leaf
+  /// of the freely generated parts (which read no scalar variable at all).
+  ///
+  /// Deliberately not applied on a spine: it used to be, back when a spine load
+  /// usually had no array it could legally use and the weight was really
+  /// compensating for how often it was discarded. Now that a spine can create
+  /// the array it loads from, the same weight would make almost every step of
+  /// an integer spine a load and leave it with no multiplications at all --
+  /// which are the very operators the '--resource-sharing' target this exists
+  /// for wants to see shared. The continuation weights below are all a spine
+  /// needs.
+  constexpr static std::size_t ARRAY_READ_WEIGHT = 16;
+
   /// Weight, relative to the default, given to the expressions that can
   /// continue a spine which still has latency to cover. Large enough that
   /// ending the spine early -- always legal, and left at the default weight --
@@ -657,15 +677,8 @@ private:
 
   /// Returns the state of the spine 'context' is on. Only valid on a spine,
   /// i.e. while 'context.remainingLatency' is set.
-  static SpineState getSpineState(const TypingContext &context) {
+  static SpineState getSpineState(const SpineTypingContext &context) {
     return {*context.remainingLatency, context.spineDelayNs};
-  }
-
-  /// Returns the state a spine of 'latency' cycles starts out in for a value of
-  /// 'type'.
-  SpineState getInitialSpineState(ast::PrimitiveType type,
-                                  std::size_t latency) const {
-    return {latency, Self::getInitialSpineDelayNs(latencies, type)};
   }
 
   /// Returns the state a spine in 'state' reaches by continuing into an
@@ -761,7 +774,7 @@ private:
   /// none if the subelement hangs off the spine -- which every subelement of an
   /// expression that is not itself on a spine does, as do the subelements that
   /// are not expressions at all (an array read's array).
-  static TypingContext descend(TypingContext context,
+  static SpineTypingContext descend(SpineTypingContext context,
                                std::optional<SpineState> state) {
     if (!context.remainingLatency) {
       context.offSpineDepth++;
@@ -782,10 +795,6 @@ private:
     context.spineDelayNs = state->delayNs;
     return context;
   }
-
-  Self &self() { return static_cast<Self &>(*this); }
-
-  const Self &self() const { return static_cast<const Self &>(*this); }
 
   Randomly &random;
   const SpineLatencyModel &latencies;
