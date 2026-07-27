@@ -8,10 +8,11 @@
 #include "hls-fuzzer/OptionalTypeSystem.h"
 #include "hls-fuzzer/Randomly.h"
 #include "hls-fuzzer/TypeSystem.h"
+#include "hls-fuzzer/VariableTypeSystem.h"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
-#include <set>
 #include <string>
 
 namespace dynamatic::gen {
@@ -48,6 +49,19 @@ struct RecurrenceTypingContext : SpineTypingContext {
   /// right-hand side is currently being generated. Empty if no such right-hand
   /// side is being generated; non-empty is what marks "inside a recurrence".
   std::string recurrenceVariable;
+  /// Variables written by the innermost-loop recurrences generated so far that
+  /// are in scope here, read back by
+  /// 'getExistingScalarParameterProbabilityTable' to keep them alive.
+  ///
+  /// They are threaded through the context rather than collected in a member
+  /// set so that they are naturally scoped to the current generation path and
+  /// discarded when the generator backtracks over a subtree; a member set would
+  /// keep the variables of a discarded attempt forever and bias later draws
+  /// towards variables the program does not end up containing. It is also what
+  /// makes the dependency explicit: a recurrence can only be kept alive by
+  /// something generated *after* it, which is why the return statement depends
+  /// on the function's statements (see 'getFunctionTransferFns').
+  VariableMap<NoValue> recurrenceVariables;
 };
 
 /// Sub type system turning the scalar assignments of an innermost loop into the
@@ -213,11 +227,19 @@ public:
     return !context.recurrenceVariable.empty();
   }
 
-  /// Threads the "innermost" bit ('inInnermostLoop') along the statements of a
-  /// list. As the list is generated head-first, the statements after the head
-  /// inherit the bit from the head's output, so a loop among them (which clears
-  /// it, see 'getStructuredForStatementTransferFns') makes every statement
-  /// generated after it -- i.e. every later one -- unbiased straight-line code.
+  /// Makes the return statement see the recurrence variables the function's
+  /// statements created, which is what lets it read one and thereby keep its
+  /// loop alive. Note that this is also what orders the two: a return value can
+  /// only keep a recurrence alive if the recurrence is generated first.
+  TransferFnArray<ast::Function> getFunctionTransferFns() override;
+
+  /// Threads the "innermost" bit ('inInnermostLoop'), and the recurrence
+  /// variables created so far, along the statements of a list. As the list is
+  /// generated head-first, the statements after the head inherit both from the
+  /// head's output, so a loop among them (which clears the bit, see
+  /// 'getStructuredForStatementTransferFns') makes every statement generated
+  /// after it -- i.e. every later one -- unbiased straight-line code, and the
+  /// recurrences it carries are visible to every one of them.
   TransferFnArray<ast::StatementList> getStatementListTransferFns() override;
 
   TransferFnArray<ast::StructuredForStatement>
@@ -232,9 +254,9 @@ public:
   ProbabilityTable<ExpressionKey>
   getExpressionProbabilityTable(const RecurrenceTypingContext &context) const;
 
-  ProbabilityTable<ExistingScalarParameterKey>
+  static ProbabilityTable<ExistingScalarParameterKey>
   getExistingScalarParameterProbabilityTable(
-      const RecurrenceTypingContext &context) const;
+      const RecurrenceTypingContext &context);
 
 private:
   /// Shorthand for the spine type system's own implementations, which several
@@ -267,14 +289,26 @@ private:
     return context.inInnermostLoop && !context.bodyHasSpine;
   }
 
+  /// Returns 'context' with 'name' tracked as a recurrence variable that is in
+  /// scope from here on (see 'RecurrenceTypingContext::recurrenceVariables').
+  [[nodiscard]] RecurrenceTypingContext
+  trackRecurrenceVariable(RecurrenceTypingContext context,
+                          llvm::StringRef name) const {
+    context.recurrenceVariables =
+        context.recurrenceVariables.insert(*recurrenceVariableFactory, name,
+                                           NoValue());
+    return context;
+  }
+
   /// Initiation interval every recurrence is grown for, i.e. the latency of the
   /// spine each of them is built out of.
   std::size_t targetII;
 
-  /// Names of the variables written by innermost-loop recurrences, populated as
-  /// they are generated and read back by
-  /// 'getExistingScalarParameterProbabilityTable' to keep them alive.
-  std::set<std::string> recurrenceVariables;
+  /// Factory backing every 'RecurrenceTypingContext::recurrenceVariables' map.
+  /// Held behind a 'unique_ptr' as the type system itself must stay movable for
+  /// conjunction, and as the maps in the contexts point to it.
+  std::unique_ptr<VariableMap<NoValue>::Factory> recurrenceVariableFactory =
+      std::make_unique<VariableMap<NoValue>::Factory>();
 };
 
 } // namespace detail

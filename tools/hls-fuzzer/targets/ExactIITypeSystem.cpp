@@ -32,6 +32,20 @@ LoopMemoryContext mergeHead(LoopMemoryContext context,
 
 } // namespace
 
+TransferFnArray<ast::Function> RecurrenceTypeSystem::getFunctionTransferFns() {
+  return {
+      /*return type=*/copyFromInput<ast::Function>(),
+      /*statements=*/copyFromInput<ast::Function>(),
+      // The return statement is generated with the context the statements left
+      // behind, so it sees the recurrence variables they created (see
+      // 'getExistingScalarParameterProbabilityTable'). Depending on them is
+      // also what forces them to be generated first, which they have to be for
+      // there to be anything to keep alive.
+      /*return statement=*/copyFrom<ast::Function, ast::Function::STATEMENTS>(),
+      /*output=*/copyInputToOutput<ast::Function>(),
+  };
+}
+
 TransferFnArray<ast::StructuredForStatement>
 RecurrenceTypeSystem::getStructuredForStatementTransferFns() {
   return {
@@ -55,14 +69,23 @@ RecurrenceTypeSystem::getStructuredForStatementTransferFns() {
             return context;
           }),
       /*output=*/
-      OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY>(
+      OutputTransferFn<ast::StructuredForStatement, INPUT_DEPENDENCY,
+                       ast::StructuredForStatement::BODY>(
           [](const ast::StructuredForStatement &,
-             RecurrenceTypingContext context) {
+             RecurrenceTypingContext context,
+             const RecurrenceTypingContext &bodyOutput) {
             // This loop is a nested loop in its enclosing body; from here on
             // the enclosing loop is no longer innermost (see the class comment
             // and 'getStatementListTransferFns', which carries this bit to the
             // statements that follow).
             context.inInnermostLoop = false;
+            // The recurrences the body carries do escape the loop, unlike the
+            // rest of what the body did with the context: every scalar the
+            // generator creates is a function parameter, so a recurrence
+            // variable is in scope after its loop and reading it there is the
+            // whole point of tracking it.
+            context.recurrenceVariables = context.recurrenceVariables.merge(
+                bodyOutput.recurrenceVariables);
             return context;
           }),
   };
@@ -98,9 +121,17 @@ RecurrenceTypeSystem::getStatementListTransferFns() {
             // way, so only the statements up to the first one are constrained
             // (see 'discardArrayAssignmentStatement').
             context.bodyHasSpine = headOutput.bodyHasSpine;
+            // Everything the head created is in scope for the statements after
+            // it.
+            context.recurrenceVariables = headOutput.recurrenceVariables;
             return context;
           }),
-      /*output=*/copyInputToOutput<ast::StatementList>(),
+      // The list's own output is the tail's, which by the chain above has
+      // accumulated what every statement in the list created. This is what
+      // carries a loop body's recurrences up to the loop and a function's up to
+      // its return statement.
+      /*output=*/
+      copyToOutput<ast::StatementList, ast::StatementList::STATEMENT_LIST>(),
   };
 }
 
@@ -142,11 +173,12 @@ RecurrenceTypeSystem::getScalarAssignmentStatementTransferFns() {
             // loop (see 'getExistingScalarParameterProbabilityTable'), and note
             // that the body now has the recurrence its other statements were
             // waiting for (see 'discardArrayAssignmentStatement').
-            if (context.inInnermostLoop) {
-              recurrenceVariables.insert(node.getVariable().str());
-              context.bodyHasSpine = true;
-            }
-            return context;
+            if (!context.inInnermostLoop)
+              return context;
+
+            context.bodyHasSpine = true;
+            return trackRecurrenceVariable(std::move(context),
+                                           node.getVariable());
           }),
   };
 }
@@ -167,13 +199,13 @@ RecurrenceTypeSystem::getExpressionProbabilityTable(
 
 ProbabilityTable<AbstractTypeSystem::ExistingScalarParameterKey>
 RecurrenceTypeSystem::getExistingScalarParameterProbabilityTable(
-    const RecurrenceTypingContext &context) const {
+    const RecurrenceTypingContext &context) {
   ProbabilityTable<ExistingScalarParameterKey> table;
   // Outside of any loop (a top-level statement or the return value), strongly
-  // prefer reading the recurrence variables so their loops stay alive.
+  // prefer reading the recurrence variables in scope so their loops stay alive.
   if (!context.inLoop)
-    for (const std::string &name : recurrenceVariables)
-      table[name] = USE_AFTER_LOOP_WEIGHT;
+    for (const auto &entry : context.recurrenceVariables)
+      table[entry.first] = USE_AFTER_LOOP_WEIGHT;
   return table;
 }
 
