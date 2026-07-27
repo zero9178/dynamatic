@@ -6,6 +6,7 @@
 #include "RandomCTypeSystem.h"
 #include "SharingAffinityTypeSystem.h"
 #include "SpineLatencyModel.h"
+#include "TargetUtils.h"
 #include "TerminationTypeSystem.h"
 #include "hls-fuzzer/ConjunctionTypeSystem.h"
 #include "hls-fuzzer/LimitTypeSystem.h"
@@ -44,12 +45,22 @@ class ResourceSharingTypeSystem final
   constexpr static std::size_t MAX_TARGET_II = 12;
 
   /// Maximum expression depth. Deeper than the shared limit as a spine spends
-  /// depth on the operators realizing the target II (up to one per cycle for an
-  /// integer load chain), which this limit must comfortably exceed so it never
-  /// cuts a spine short. Everything hanging off a spine is kept at the shared
-  /// depth by 'MAX_OFF_SPINE_EXPRESSION_DEPTH', which is what keeps expressions
-  /// from growing exponentially with the II.
-  constexpr static std::size_t MAX_EXPRESSION_DEPTH = MAX_TARGET_II + 12;
+  /// depth on the operators realizing the target II, which this limit must
+  /// comfortably exceed so it never cuts a spine short. A pipelined operator
+  /// costs one level per cycle it covers (an integer load chain being the
+  /// deepest at one level per cycle), but a *combinational* one has to be
+  /// repeated until its accumulated delay no longer meets the clock period,
+  /// which takes up to eight levels per cycle at the periods and delays the
+  /// components are characterized with. Such a run is only ever needed for the
+  /// cycles no pipelined operator can cover -- at most two, the largest gap a
+  /// floating-point multiplication's latency leaves -- so a spine needs about
+  /// 'MAX_TARGET_II + 16' levels in the worst case it is expected to reach, and
+  /// this leaves some slack on top.
+  ///
+  /// Everything hanging off a spine is kept at the shared depth by
+  /// 'MAX_OFF_SPINE_EXPRESSION_DEPTH', which is what keeps expressions from
+  /// growing exponentially with the II.
+  constexpr static std::size_t MAX_EXPRESSION_DEPTH = MAX_TARGET_II + 24;
 
   /// Maximum depth of the expressions hanging off a recurrence. Matches the
   /// expression depth the '--random-c' target generates with, so that ordinary
@@ -89,8 +100,8 @@ private:
             }()),
             TerminationTypeSystem(random), SequenceLoopGeneratorTypeSystem(),
             /*SharingAffinityTypeSystem(),*/
-            ExactIITypeSystem(random, latencies, targetII,
-                              MAX_OFF_SPINE_EXPRESSION_DEPTH)),
+            ExactIITypeSystem(random, latencies, TARGET_CLOCK_PERIOD_NS,
+                              targetII, MAX_OFF_SPINE_EXPRESSION_DEPTH)),
         targetII(targetII) {}
 
   std::size_t targetII;

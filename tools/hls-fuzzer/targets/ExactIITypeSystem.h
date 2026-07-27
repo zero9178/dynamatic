@@ -53,6 +53,13 @@ struct SpineTypingContext {
   /// which case it holds the latency, in cycles, still to be covered by the
   /// operators between here and the leaf that reads 'recurrenceVariable'.
   std::optional<std::size_t> remainingLatency;
+  /// Combinational delay, in nanoseconds, already on the path the expression
+  /// being generated drives: the delay of the spine's operators between here
+  /// and the closest register on the way to the recurrence's root. Meaningful
+  /// only while on a spine (i.e. while 'remainingLatency' is set), where it is
+  /// what decides when buffer placement has to cut that path and charge the
+  /// recurrence a cycle for it (see 'SpineTypeSystem::advance').
+  double spineDelayNs = 0.0;
   /// Number of expressions between the expression being generated and the
   /// closest enclosing expression that is not part of a spine, i.e. how deep it
   /// is within a freely generated expression. Meaningless while on a spine.
@@ -93,21 +100,42 @@ struct SpineTypingContext {
 /// is not innermost and is never measured -- and generating top-down is what
 /// lets the statement budget terminate the recursion.
 ///
+/// A recurrence's latency comes from two sources, and the spine accounts for
+/// both (see 'advance'):
+/// * The latency of the pipelined operators on it, which is what the term
+///   usually means.
+/// * The cycles buffer placement adds to it. The FPGA20 algorithm the
+///   generated programs are compiled with does not only balance latency, it
+///   also has to meet the clock period: it sums the combinational delay along
+///   every path and places a buffer once that sum would exceed the period. A
+///   buffer on a recurrence registers it and therefore costs it a cycle
+///   exactly like a pipeline register does. A chain of combinational operators
+///   is thus not free, it merely charges its cycles in coarser steps -- and it
+///   is the *only* way a floating-point recurrence can cover an odd number of
+///   cycles, as the operators it does have (a multiplication of two or three
+///   cycles, an addition of six or seven) are too coarse to land on every II.
+///
 /// Unlike a previous incarnation this makes no attempt to hit the II *exactly*:
 /// there is no proof that a chain realizing the wanted latency exists, no
 /// backing off, and no getting stuck. Instead the wanted II is made merely
 /// *likely* (see below), which is enough for the statistic gathered over many
 /// programs and is drastically simpler:
-/// * A spine operator is allowed only while its latency is in '(0, remaining]',
-///   so the covered latency strictly increases and never overshoots. Once
-///   'remaining' reaches zero no operator is left and the spine must read 'x'.
+/// * A spine operator is allowed only while what it costs is at most the
+///   latency still to be covered, so the covered latency never overshoots.
+///   Once 'remaining' reaches zero no operator is left and the spine must read
+///   'x'. Note that a combinational operator often costs nothing at all, in
+///   which case it makes no progress towards the wanted latency but does
+///   towards the clock period the path it lands on must still meet; the spine
+///   terminates on the delay budget rather than on the latency budget alone.
 /// * Reading 'x' is *always* a legal way to end the spine, even with latency
 ///   still to cover. This is what guarantees the generator can never paint
 ///   itself into a corner, at the cost of the occasional recurrence that ends
 ///   short of the wanted II (a loop-carried integer recurrence realizes every
 ///   II exactly through one-cycle array loads, so this mostly affects
 ///   floating-point recurrences whose operators are too coarse to land on some
-///   IIs). The probability tables make an early end unlikely.
+///   IIs). The probability tables make an early end a last resort: every
+///   operator that still fits outweighs it by 'SPINE_CONTINUE_WEIGHT', so the
+///   spine only ends early once every one of them has been discarded.
 ///
 /// Everything that hangs off the spine (the other operand of each of its
 /// operators) stays a freely generated expression, so programs keep their
@@ -131,15 +159,22 @@ class SpineTypeSystem final
 public:
   /// Constructs a type system that makes every scalar assignment in an
   /// innermost loop carry a recurrence of about 'targetII' cycles, using the
-  /// latencies in 'latencies'.
+  /// timing models in 'latencies'.
   ///
+  /// 'targetPeriodNs' is the clock period, in nanoseconds, the generated
+  /// program is compiled with. It is the budget a recurrence's combinational
+  /// paths must fit in before buffer placement cuts them and charges a cycle
+  /// for it (see 'advance'). Because it is also the period 'latencies' selects
+  /// its operator implementations for, the two must agree, which the
+  /// constructor asserts.
   /// A spine may need to be deeper than an expression would otherwise be
   /// allowed to grow, so the depth of everything hanging off it is limited to
   /// 'maxOffSpineDepth' here, while the generator's own (larger) expression
   /// depth limit is what still bounds the spine itself. Keeping the two apart
   /// is what keeps a program's size independent of the II it is generated for.
   SpineTypeSystem(Randomly &random, const SpineLatencyModel &latencies,
-                  std::size_t targetII, std::size_t maxOffSpineDepth);
+                  double targetPeriodNs, std::size_t targetII,
+                  std::size_t maxOffSpineDepth);
 
   bool discardScalarType(const ast::ScalarType &scalarType,
                          const SpineTypingContext &context) const;
@@ -261,8 +296,8 @@ public:
     return context.spineLoadArray;
   }
 
-  /// Records, once an array is picked as a spine load, that it must not later be
-  /// written anywhere (see 'discardExistingArrayParameter').
+  /// Records, once an array is picked as a spine load, that it must not later
+  /// be written anywhere (see 'discardExistingArrayParameter').
   TransferFnArray<ast::ExistingArrayParameter>
   getExistingArrayParameterTransferFns() override;
 
@@ -320,20 +355,89 @@ private:
   /// loops) alive.
   constexpr static std::size_t USE_AFTER_LOOP_WEIGHT = 32;
 
-  /// Returns whether the spine 'context' is on may continue into an operator of
-  /// 'latency' cycles, i.e. whether that operator makes progress ('latency' is
-  /// positive) without overshooting the latency still to be covered.
-  static bool canContinueSpine(const SpineTypingContext &context,
-                               std::size_t latency) {
-    return latency > 0 && latency <= *context.remainingLatency;
+  /// Weight, relative to the default, given to the expressions that can
+  /// continue a spine which still has latency to cover. Large enough that
+  /// ending the spine early -- always legal, and left at the default weight --
+  /// is a last resort rather than one alternative among many (see
+  /// 'getExpressionProbabilityTable').
+  constexpr static std::size_t SPINE_CONTINUE_WEIGHT = 1024;
+
+  /// Additional weight, on top of 'SPINE_CONTINUE_WEIGHT', given to a
+  /// *pipelined* operator that can continue a spine. A pipelined operator buys
+  /// its cycles with a single level of expression depth, whereas a
+  /// combinational one has to be repeated until its accumulated delay no longer
+  /// meets the clock period -- up to eight times per cycle at the periods and
+  /// delays the components are characterized with. Preferring the pipelined
+  /// route keeps a recurrence's expression from growing several times deeper
+  /// than the II it realizes, and thereby keeps programs from growing with it.
+  ///
+  /// This is a preference, not a restriction: where no pipelined operator fits
+  /// the latency still to be covered -- which is the situation a floating-point
+  /// recurrence needing an odd number of cycles is in -- the combinational ones
+  /// are all that is left and still comfortably outweigh ending the spine
+  /// early.
+  constexpr static std::size_t SPINE_PIPELINED_WEIGHT = 64;
+
+  /// How far along a spine is: the latency, in cycles, still to be covered
+  /// before it must read the recurrence variable, and the combinational delay
+  /// already on the path the next operator will drive.
+  struct SpineState {
+    std::size_t remainingLatency;
+    double delayNs;
+  };
+
+  /// Returns the state of the spine 'context' is on. Only valid on a spine,
+  /// i.e. while 'context.remainingLatency' is set.
+  static SpineState getSpineState(const SpineTypingContext &context) {
+    return {*context.remainingLatency, context.spineDelayNs};
   }
 
+  /// Returns the state a spine in 'state' reaches by continuing into an
+  /// operator of 'timing', or none if that operator may not be used there at
+  /// all -- which is also what makes this the single place deciding whether a
+  /// spine may continue into a given operator.
+  ///
+  /// A pipelined operator costs its own latency and registers its output, so
+  /// the operand it continues into starts a fresh combinational path. A
+  /// combinational one instead extends the path it sits on by its own delay; as
+  /// long as that path still meets the clock period it costs nothing, and once
+  /// it does not, buffer placement has to cut it, which costs the one cycle a
+  /// buffer adds. Either way the cost may not exceed the latency still to be
+  /// covered.
+  std::optional<SpineState>
+  advance(SpineState state, std::optional<SpineNodeTiming> timing) const;
+
+  /// Returns the state a spine in 'state' reaches by passing through a
+  /// combinational operator it did not choose but that comes with a node it
+  /// did (an array read's index mask). Such an operator is on the path either
+  /// way, so unlike in 'advance' it may extend a spine that has just covered
+  /// its last cycle. It is rejected only if the path it lands on would have to
+  /// be cut after all, as that cycle is one the spine has no budget left for.
+  std::optional<SpineState> extendPath(SpineState state,
+                                       SpineNodeTiming timing) const;
+
+  /// Returns the state a spine in 'state' reaches by continuing into the
+  /// *index* of an array read, which passes through the mask the generator
+  /// wraps every index in before it reaches the load itself (see
+  /// 'SpineLatencyModel::getArrayIndexMaskTiming'). Returns none if a spine may
+  /// not continue there.
+  std::optional<SpineState>
+  advanceIntoArrayIndex(SpineState state, ast::PrimitiveType type) const;
+
   /// Returns whether the target type of an innermost-loop assignment can start
-  /// a spine at all, i.e. whether some modeled operator of that type makes a
-  /// positive latency step no larger than the wanted II. Types that cannot are
-  /// rejected as recurrence targets so that a recurrence always gets off the
-  /// ground; this is a far cry from proving the II exactly realizable.
+  /// a spine at all, i.e. whether some modeled operator of that type may follow
+  /// the recurrence's root. Types that cannot are rejected as recurrence
+  /// targets so that a recurrence always gets off the ground; this is a far cry
+  /// from proving the II exactly realizable.
   bool canStartSpine(ast::PrimitiveType type) const;
+
+  /// Returns the state a spine starts out in for a recurrence of 'type': the
+  /// whole wanted II still to cover, and the delay of the multiplexer the
+  /// recurrence closes through at its loop's header already on its path (see
+  /// 'SpineLatencyModel::getLoopMuxTiming').
+  SpineState getInitialSpineState(ast::PrimitiveType type) const {
+    return {targetII, latencies.getLoopMuxTiming(type).dataDelayNs};
+  }
 
   /// Returns whether an expression off a spine has grown as deep as it may.
   bool isOffSpineDepthExhausted(const SpineTypingContext &context) const {
@@ -348,17 +452,16 @@ private:
   }
 
   /// Returns the context of a subelement of the expression 'context' belongs
-  /// to. 'carriesSpine' tells whether the subelement is the one a spine
-  /// continues into, 'latency' the latency of the operator the expression
-  /// lowers to.
-  ///
-  /// Note that the subelements that are not expressions (an array read's array)
-  /// never carry the spine.
+  /// to. 'state' is the state the spine continues into the subelement with, or
+  /// none if the subelement hangs off the spine -- which every subelement of an
+  /// expression that is not itself on a spine does, as do the subelements that
+  /// are not expressions at all (an array read's array).
   static SpineTypingContext descend(SpineTypingContext context,
-                                    bool carriesSpine, std::size_t latency);
+                                    std::optional<SpineState> state);
 
   Randomly &random;
   const SpineLatencyModel &latencies;
+  double targetPeriodNs;
   std::size_t targetII;
   std::size_t maxOffSpineDepth;
 
@@ -368,10 +471,10 @@ private:
   std::set<std::string> recurrenceVariables;
 
   /// Names of the arrays a spine loads from and of the arrays an array
-  /// assignment writes to *anywhere* in the program. Kept function-wide disjoint
-  /// so a spine load never sits on an array behind an LSQ (see
-  /// 'discardExistingArrayParameter'); each is consulted when picking the other's
-  /// array and grown as they are generated.
+  /// assignment writes to *anywhere* in the program. Kept function-wide
+  /// disjoint so a spine load never sits on an array behind an LSQ (see
+  /// 'discardExistingArrayParameter'); each is consulted when picking the
+  /// other's array and grown as they are generated.
   std::set<std::string> spineLoadArrays;
   std::set<std::string> writtenArrays;
 };
@@ -578,8 +681,11 @@ private:
 /// by growing a *spine*: a path of expressions from the right-hand side's root
 /// down to a single leaf reading 'x' again. The context carries the latency
 /// still to be covered between an expression and that leaf; each operator on
-/// the spine subtracts its own latency (looked up in 'SpineLatencyModel') from
-/// it, and the leaf reading 'x' is what ends the spine.
+/// the spine subtracts what it costs (looked up in 'SpineLatencyModel') from
+/// it, and the leaf reading 'x' is what ends the spine. An operator costs
+/// either its own latency or, if it is combinational, the cycle buffer
+/// placement charges once the delay accumulated along the spine no longer meets
+/// the clock period (see 'SpineTypeSystem').
 ///
 /// It combines two independent sub type systems:
 /// * The 'SpineTypeSystem', which grows those recurrences.
@@ -597,11 +703,24 @@ private:
 /// 'getStatementListTransferFns' switches it off again for everything following
 /// a nested loop, exactly where the enclosing loop stops being innermost.
 ///
-/// Note that all of this only bounds the II from below: buffer placement may
-/// still add latency to a recurrence in order to meet the clock period, and the
-/// II of a loop that contains another loop is dominated by the inner loop's
-/// execution rather than by any of its own recurrences. The prescribed II is
-/// therefore only expected to be met by innermost loops.
+/// Note that all of this only bounds the II from below, and that the II of a
+/// loop containing another loop is dominated by the inner loop's execution
+/// rather than by any of its own recurrences. The prescribed II is therefore
+/// only expected to be met by innermost loops.
+///
+/// The cycles buffer placement adds in order to meet the clock period are part
+/// of what the spine accounts for, but only along the recurrence itself: the
+/// combinational paths the model walks are the spine's own operators plus the
+/// multiplexer the recurrence closes through and the masking of any array index
+/// on it. Delay elsewhere in the circuit is not modeled, which is sound as long
+/// as buffer placement prefers to cut a path that is not on a recurrence -- it
+/// can do so without costing any loop throughput, whereas cutting the
+/// recurrence costs the very II it is optimizing. Two approximations remain and
+/// both are deliberate: the combinational path is cut greedily rather than as
+/// the MILP would place its buffers optimally, and delays are looked up at the
+/// bitwidths the C program declares even though
+/// '--handshake-optimize-bitwidths' may narrow an operator (and thereby speed
+/// it up) before buffer placement sees it.
 class ExactIITypeSystem final
     : public ConjunctionTypeSystemBase<
           ExactIITypeSystem, detail::SpineTypeSystem,
@@ -609,13 +728,15 @@ class ExactIITypeSystem final
 public:
   /// Constructs a type system that makes every scalar assignment in an
   /// innermost loop carry a recurrence of about 'targetII' cycles, using the
-  /// latencies in 'latencies'. See 'SpineTypeSystem' for 'maxOffSpineDepth'.
+  /// timing models in 'latencies'. See 'SpineTypeSystem' for 'targetPeriodNs'
+  /// and 'maxOffSpineDepth'.
   ExactIITypeSystem(Randomly &random, const SpineLatencyModel &latencies,
-                    std::size_t targetII, std::size_t maxOffSpineDepth)
-      : ConjunctionTypeSystemBase(detail::SpineTypeSystem(random, latencies,
-                                                          targetII,
-                                                          maxOffSpineDepth),
-                                  detail::LoopMemoryTypeSystem()) {}
+                    double targetPeriodNs, std::size_t targetII,
+                    std::size_t maxOffSpineDepth)
+      : ConjunctionTypeSystemBase(
+            detail::SpineTypeSystem(random, latencies, targetPeriodNs, targetII,
+                                    maxOffSpineDepth),
+            detail::LoopMemoryTypeSystem()) {}
 
   /// Switches the memory type system on for the body of every loop, which is
   /// also what opens the fresh per-loop scope its disjointness is enforced

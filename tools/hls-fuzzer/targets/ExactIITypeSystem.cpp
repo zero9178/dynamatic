@@ -34,32 +34,100 @@ LoopMemoryContext mergeHead(LoopMemoryContext context,
 
 SpineTypeSystem::SpineTypeSystem(Randomly &random,
                                  const SpineLatencyModel &latencies,
-                                 std::size_t targetII,
+                                 double targetPeriodNs, std::size_t targetII,
                                  std::size_t maxOffSpineDepth)
-    : random(random), latencies(latencies), targetII(targetII),
-      maxOffSpineDepth(maxOffSpineDepth) {}
+    : random(random), latencies(latencies), targetPeriodNs(targetPeriodNs),
+      targetII(targetII), maxOffSpineDepth(maxOffSpineDepth) {
+  assert(targetPeriodNs == latencies.getTargetPeriodNs() &&
+         "the period a path must meet is the period the operators on it were "
+         "characterized for");
+}
+
+std::optional<SpineTypeSystem::SpineState>
+SpineTypeSystem::advance(SpineState state,
+                         std::optional<SpineNodeTiming> timing) const {
+  // Nothing may be appended to a spine that has covered its latency: it has to
+  // read the recurrence variable and end. Note that this is what keeps a run of
+  // combinational operators, which need not cost anything at all, from growing
+  // past the wanted II.
+  if (!timing || state.remainingLatency == 0)
+    return std::nullopt;
+
+  if (timing->latency > 0) {
+    // A pipelined operator costs its latency and registers its output, so the
+    // operand it continues into starts a combinational path of its own.
+    if (timing->latency > state.remainingLatency)
+      return std::nullopt;
+
+    return SpineState{state.remainingLatency - timing->latency, 0.0};
+  }
+
+  // A combinational operator instead extends the path it drives by its own
+  // delay. While the extended path still meets the clock period it costs the
+  // recurrence nothing.
+  double extended = state.delayNs + timing->dataDelayNs;
+  if (extended <= targetPeriodNs)
+    return SpineState{state.remainingLatency, extended};
+
+  // Once it does not, buffer placement has to cut the path, which registers it
+  // and costs the recurrence the one cycle a buffer adds. The cut goes on the
+  // operator's *output*, as everything above it was already known to meet the
+  // period, so the operand it continues into starts from the operator's own
+  // delay alone. An operator no cut can help -- one whose delay exceeds the
+  // period by itself -- is rejected rather than modeled as if a single buffer
+  // sufficed.
+  if (timing->dataDelayNs > targetPeriodNs)
+    return std::nullopt;
+
+  return SpineState{state.remainingLatency - 1, timing->dataDelayNs};
+}
+
+std::optional<SpineTypeSystem::SpineState>
+SpineTypeSystem::extendPath(SpineState state, SpineNodeTiming timing) const {
+  assert(timing.latency == 0 &&
+         "only a combinational operator extends a path");
+
+  double extended = state.delayNs + timing.dataDelayNs;
+  if (extended <= targetPeriodNs)
+    return SpineState{state.remainingLatency, extended};
+
+  // The path has to be cut after all, which costs a cycle the spine may not
+  // have; from here on the operator is no different from a chosen one.
+  return advance(state, timing);
+}
+
+std::optional<SpineTypeSystem::SpineState>
+SpineTypeSystem::advanceIntoArrayIndex(SpineState state,
+                                       ast::PrimitiveType type) const {
+  std::optional<SpineState> load =
+      advance(state, latencies.getArrayReadTiming(type));
+  if (!load)
+    return std::nullopt;
+
+  // The index does not drive the load directly: it is masked into the array's
+  // bounds first, and that mask sits on the spine like any other combinational
+  // operator.
+  return extendPath(*load, latencies.getArrayIndexMaskTiming());
+}
 
 bool SpineTypeSystem::canStartSpine(ast::PrimitiveType type) const {
-  auto fits = [&](std::optional<std::size_t> latency) {
-    return latency && *latency > 0 && *latency <= targetII;
-  };
-
+  SpineState state = getInitialSpineState(type);
   for (ast::BinaryExpression::Op op : enumRange<ast::BinaryExpression::Op>())
-    if (fits(latencies.getBinaryLatency(op, type)))
+    if (advance(state, latencies.getBinaryTiming(op, type)))
       return true;
-  return fits(latencies.getArrayReadLatency(type)) ||
-         fits(latencies.getSelectLatency(type));
+
+  return advanceIntoArrayIndex(state, type).has_value() ||
+         advance(state, latencies.getSelectTiming(type)).has_value();
 }
 
 SpineTypingContext SpineTypeSystem::descend(SpineTypingContext context,
-                                            bool carriesSpine,
-                                            std::size_t latency) {
+                                            std::optional<SpineState> state) {
   if (!context.remainingLatency) {
     context.offSpineDepth++;
     return context;
   }
 
-  if (!carriesSpine) {
+  if (!state) {
     // The subelement hangs off the spine: it is the root of a freely generated
     // expression and its depth is counted from here. The recurrence variable
     // and type are kept so the freely generated part still knows it is inside a
@@ -69,9 +137,8 @@ SpineTypingContext SpineTypeSystem::descend(SpineTypingContext context,
     return context;
   }
 
-  assert(latency <= *context.remainingLatency &&
-         "operator must have been discarded");
-  *context.remainingLatency -= latency;
+  context.remainingLatency = state->remainingLatency;
+  context.spineDelayNs = state->delayNs;
   return context;
 }
 
@@ -127,9 +194,8 @@ bool SpineTypeSystem::discardBinaryExpression(
   if (!context.remainingLatency)
     return isOffSpineDepthExhausted(context);
 
-  std::optional<std::size_t> latency =
-      latencies.getBinaryLatency(op, *context.recurrenceType);
-  return !latency || !canContinueSpine(context, *latency);
+  return !advance(getSpineState(context),
+                  latencies.getBinaryTiming(op, *context.recurrenceType));
 }
 
 bool SpineTypeSystem::discardConditionalExpression(
@@ -140,9 +206,8 @@ bool SpineTypeSystem::discardConditionalExpression(
   // A spine passes through one of the two values of a conditional expression,
   // never through its condition: a condition is an implicit comparison against
   // zero whose result is an 'int' regardless of the recurrence's type.
-  std::optional<std::size_t> latency =
-      latencies.getSelectLatency(*context.recurrenceType);
-  return !latency || !canContinueSpine(context, *latency);
+  return !advance(getSpineState(context),
+                  latencies.getSelectTiming(*context.recurrenceType));
 }
 
 bool SpineTypeSystem::discardArrayReadExpression(
@@ -152,9 +217,8 @@ bool SpineTypeSystem::discardArrayReadExpression(
 
   // A spine can only pass through an array read's index, never through the
   // array itself, as only the index is an expression.
-  std::optional<std::size_t> latency =
-      latencies.getArrayReadLatency(*context.recurrenceType);
-  return !latency || !canContinueSpine(context, *latency);
+  return !advanceIntoArrayIndex(getSpineState(context),
+                                *context.recurrenceType);
 }
 
 std::optional<ast::Constant>
@@ -276,9 +340,8 @@ SpineTypeSystem::getScalarAssignmentStatementTransferFns() {
       /*value=*/
       TransferFn<ast::ScalarAssignmentStatement, INPUT_DEPENDENCY,
                  ast::ScalarAssignmentStatement::TARGET>(
-          [targetII = targetII](SpineTypingContext context,
-                                const SpineTypingContext &,
-                                const ast::ScalarParameter &target) {
+          [this](SpineTypingContext context, const SpineTypingContext &,
+                 const ast::ScalarParameter &target) {
             // Note that depending on the target forces it to be generated
             // before the value, which is what makes its name and type available
             // here. Top-level assignments (not in an innermost loop) are freely
@@ -286,10 +349,13 @@ SpineTypeSystem::getScalarAssignmentStatementTransferFns() {
             if (!context.inInnermostLoop)
               return context;
 
-            context.recurrenceVariable = target.getName().str();
-            context.recurrenceType =
+            ast::PrimitiveType type =
                 llvm::cast<ast::PrimitiveType>(target.getDataType());
-            context.remainingLatency = targetII;
+            SpineState state = getInitialSpineState(type);
+            context.recurrenceVariable = target.getName().str();
+            context.recurrenceType = type;
+            context.remainingLatency = state.remainingLatency;
+            context.spineDelayNs = state.delayNs;
             return context;
           }),
       /*output=*/
@@ -318,13 +384,15 @@ SpineTypeSystem::getBinaryExpressionTransferFns(ast::BinaryExpression::Op op) {
   auto operandTransferFn = [&](bool carriesSpine) {
     return TransferFn<ast::BinaryExpression, INPUT_DEPENDENCY>(
         [this, op, carriesSpine](SpineTypingContext context) {
-          std::size_t latency = 0;
-          if (context.remainingLatency)
-            // The operator is known to be modeled: an expression on a spine is
-            // otherwise discarded by 'discardBinaryExpression'.
-            latency = *latencies.getBinaryLatency(op, *context.recurrenceType);
+          std::optional<SpineState> state;
+          if (context.remainingLatency && carriesSpine)
+            // The operator is known to be usable here: an expression on a spine
+            // is otherwise discarded by 'discardBinaryExpression'.
+            state = advance(getSpineState(context),
+                            latencies.getBinaryTiming(op,
+                                                      *context.recurrenceType));
 
-          return descend(std::move(context), carriesSpine, latency);
+          return descend(std::move(context), state);
         });
   };
 
@@ -343,8 +411,7 @@ SpineTypeSystem::getUnaryExpressionTransferFns(ast::UnaryExpression::Op op) {
       /*operand=*/
       TransferFn<ast::UnaryExpression, INPUT_DEPENDENCY>(
           [](SpineTypingContext context) {
-            return descend(std::move(context), /*carriesSpine=*/false,
-                           /*latency=*/0);
+            return descend(std::move(context), /*state=*/std::nullopt);
           }),
       /*output=*/copyInputToOutput<ast::UnaryExpression>(),
   };
@@ -359,8 +426,7 @@ SpineTypeSystem::getCastExpressionTransferFns() {
       /*operand=*/
       TransferFn<ast::CastExpression, INPUT_DEPENDENCY>(
           [](SpineTypingContext context) {
-            return descend(std::move(context), /*carriesSpine=*/false,
-                           /*latency=*/0);
+            return descend(std::move(context), /*state=*/std::nullopt);
           }),
       /*output=*/copyInputToOutput<ast::CastExpression>(),
   };
@@ -375,11 +441,12 @@ SpineTypeSystem::getConditionalExpressionTransferFns() {
   auto valueTransferFn = [&](bool carriesSpine) {
     return TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
         [this, carriesSpine](SpineTypingContext context) {
-          std::size_t latency = 0;
-          if (context.remainingLatency)
-            latency = *latencies.getSelectLatency(*context.recurrenceType);
+          std::optional<SpineState> state;
+          if (context.remainingLatency && carriesSpine)
+            state = advance(getSpineState(context),
+                            latencies.getSelectTiming(*context.recurrenceType));
 
-          return descend(std::move(context), carriesSpine, latency);
+          return descend(std::move(context), state);
         });
   };
 
@@ -387,8 +454,7 @@ SpineTypeSystem::getConditionalExpressionTransferFns() {
       /*condition=*/
       TransferFn<ast::ConditionalExpression, INPUT_DEPENDENCY>(
           [](SpineTypingContext context) {
-            return descend(std::move(context), /*carriesSpine=*/false,
-                           /*latency=*/0);
+            return descend(std::move(context), /*state=*/std::nullopt);
           }),
       /*true value=*/valueTransferFn(spineIntoTrueVal),
       /*false value=*/valueTransferFn(!spineIntoTrueVal),
@@ -406,23 +472,21 @@ SpineTypeSystem::getArrayReadExpressionTransferFns() {
             // (its index carries it) the loaded value flows up the spine, so
             // its element type must match the recurrence's.
             bool onSpine = context.remainingLatency.has_value();
-            context = descend(std::move(context), /*carriesSpine=*/false,
-                              /*latency=*/0);
+            context = descend(std::move(context), /*state=*/std::nullopt);
             context.spineLoadArray = onSpine;
             return context;
           }),
       /*index=*/
       TransferFn<ast::ArrayReadExpression, INPUT_DEPENDENCY>(
           [this](SpineTypingContext context) {
-            if (!context.remainingLatency)
-              return descend(std::move(context), /*carriesSpine=*/false,
-                             /*latency=*/0);
+            std::optional<SpineState> state;
+            if (context.remainingLatency)
+              // A spine only ever reaches an index if the recurrence is of
+              // integer type, in which case no floating-point type is pinned.
+              state = advanceIntoArrayIndex(getSpineState(context),
+                                            *context.recurrenceType);
 
-            // A spine only ever reaches an index if the recurrence is of
-            // integer type, in which case no floating-point type is pinned.
-            return descend(
-                std::move(context), /*carriesSpine=*/true,
-                *latencies.getArrayReadLatency(*context.recurrenceType));
+            return descend(std::move(context), state);
           }),
       /*output=*/copyInputToOutput<ast::ArrayReadExpression>(),
   };
@@ -450,7 +514,8 @@ SpineTypeSystem::getArrayAssignmentStatementTransferFns() {
       /*array parameter=*/
       TransferFn<ast::ArrayAssignmentStatement, INPUT_DEPENDENCY>(
           [](SpineTypingContext context) {
-            // The array being selected is a write target: keep it off any spine.
+            // The array being selected is a write target: keep it off any
+            // spine.
             context.isArrayAssignmentTarget = true;
             return context;
           }),
@@ -481,6 +546,43 @@ SpineTypeSystem::getExpressionProbabilityTable(
   // (which read no scalar variable at all).
   if (!context.recurrenceVariable.empty())
     table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
+
+  if (!context.remainingLatency || *context.remainingLatency == 0)
+    return table;
+
+  // On a spine that still has latency to cover, every expression that can
+  // continue it is preferred over the leaf that ends it. Reading the recurrence
+  // variable stays legal at the default weight -- it is what guarantees the
+  // generator can never paint itself into a corner -- but is thereby tried only
+  // once every operator that would make progress has been discarded, rather
+  // than competing with them on equal terms. Among the operators themselves the
+  // pipelined ones are preferred over the combinational ones, which have to be
+  // repeated to be worth a cycle (see 'SPINE_PIPELINED_WEIGHT').
+  SpineState state = getSpineState(context);
+  auto weightOf = [&](std::optional<SpineNodeTiming> timing,
+                      bool usable) -> std::size_t {
+    if (!usable)
+      return 1;
+    if (timing->latency > 0)
+      return SPINE_CONTINUE_WEIGHT * SPINE_PIPELINED_WEIGHT;
+    return SPINE_CONTINUE_WEIGHT;
+  };
+  auto weigh = [&](std::optional<SpineNodeTiming> timing) {
+    return weightOf(timing, advance(state, timing).has_value());
+  };
+
+  for (ast::BinaryExpression::Op op : enumRange<ast::BinaryExpression::Op>())
+    table[op] *= weigh(latencies.getBinaryTiming(op, *context.recurrenceType));
+  // An array read is weighed on the whole step a spine takes through it, mask
+  // included, rather than on the load alone (see 'advanceIntoArrayIndex').
+  std::optional<SpineNodeTiming> arrayRead =
+      latencies.getArrayReadTiming(*context.recurrenceType);
+  table[ast::ArrayReadExpression::Tag{}] *= weightOf(
+      arrayRead,
+      advanceIntoArrayIndex(state, *context.recurrenceType).has_value());
+  table[ast::ConditionalExpression::Tag{}] *=
+      weigh(latencies.getSelectTiming(*context.recurrenceType));
+
   return table;
 }
 
