@@ -1,7 +1,7 @@
 #ifndef HLS_FUZZER_TARGETS_EXACTIITYPESYSTEM
 #define HLS_FUZZER_TARGETS_EXACTIITYPESYSTEM
 
-#include "LoopMemoryTypeSystem.h"
+#include "LoopDependencyTypeSystem.h"
 #include "SpineLatencyModel.h"
 #include "SpineTypeSystem.h"
 #include "hls-fuzzer/ConjunctionTypeSystem.h"
@@ -89,17 +89,11 @@ struct LoopStructureTypingContext {
 /// is not innermost and is never measured -- and generating top-down is what
 /// lets the statement budget terminate the recursion.
 ///
-/// Note that the following keep the II well-defined and observable:
-/// * The recurrence variable may be read by the spine's leaf only. Every
-///   innermost-loop assignment writes to a *freshly created* variable (see
-///   'discardExistingScalarParameter'), so no variable is written twice in the
-///   same loop and the recurrence variable is the newest one when its
-///   right-hand side is generated, ruling out any second recurrence through it.
-/// * Innermost-loop variables would be dead after the loop (a kernel only
-///   observes its return value) and their loops optimized away, so the
-///   generator strongly biases the return value and the top-level statements
-///   towards reading them (see 'getExistingScalarParameterProbabilityTable').
-///   This is a bias, not a guarantee.
+/// Note that what keeps the II *observable* is a bias rather than a guarantee:
+/// a recurrence variable would be dead after its loop (a kernel only observes
+/// its return value) and the loop therefore optimized away, so the generator
+/// strongly prefers reading one wherever it may (see
+/// 'getExistingScalarParameterProbabilityTable').
 class LoopStructureTypeSystem final
     : public TypeSystem<LoopStructureTypingContext, LoopStructureTypeSystem> {
 public:
@@ -137,14 +131,9 @@ public:
   // Note the absence of 'discardScalarAssignmentStatement': a scalar assignment
   // may appear anywhere.
 
-  /// Discards an existing variable as the target of an innermost-loop
-  /// assignment, so that every recurrence writes to a freshly created variable
-  /// and no variable is written twice in one loop.
-  static bool
-  discardExistingScalarParameter(const ast::ScalarParameter &,
-                                 const LoopStructureTypingContext &context) {
-    return context.isLoopAssignmentTarget;
-  }
+  // Note the absence of 'discardExistingScalarParameter': which variable a
+  // recurrence may write to is the 'LoopDependencyTypeSystem's business, this
+  // one only says which assignments are recurrences at all.
 
   /// Makes the return statement see the recurrence variables the function's
   /// statements created, which is what lets it read one and thereby keep its
@@ -228,9 +217,9 @@ private:
 ///   expression and pins its leaf to a variable it is told to end in.
 /// * The 'LoopStructureTypeSystem', which tracks the loop nesting the decision
 ///   rests on and keeps the recurrences observable afterwards.
-/// * An optionally enabled 'LoopMemoryTypeSystem', which keeps the arrays a
-///   loop reads disjoint from the ones it writes, so that no LSQ adds a second
-///   (and larger) loop-carried recurrence on top of the spine.
+/// * An optionally enabled 'LoopDependencyTypeSystem', which keeps what a loop
+///   reads disjoint from what it writes, so that nothing but the spine carries
+///   a loop-carried dependency.
 ///
 /// Wiring the first two together is this class' own job, and it is what a
 /// recurrence *is*: at every scalar assignment in a loop that is still
@@ -241,15 +230,23 @@ private:
 /// context, so neither of the two could reach the other's (see
 /// 'ConjunctionTypeSystemBase::mapSubElementContexts').
 ///
+/// The recurrence is also the *only* dependency its loop may carry, which is
+/// what the third one is for: a loop that reads a scalar it writes elsewhere,
+/// or an array it also stores to, carries a second one whose length is none of
+/// the spine's business and which can only push the II past what was asked for.
+/// It is also what decides which variable a recurrence may write to; this class
+/// only decides which assignments grow one.
+///
 /// Only the loops that are innermost carry a recurrence and only their II is
-/// ever measured, so only they need the memory disjointness; everywhere else it
-/// would merely cost the generated programs some diversity. Which loops those
-/// are is decided dynamically, which is why the memory type system is switched
-/// on and off as generation proceeds rather than applied throughout:
+/// ever measured, so only they need that disjointness; everywhere else it would
+/// merely cost the generated programs some diversity. Which loops those are is
+/// decided dynamically, which is why the dependency type system is switched on
+/// and off as generation proceeds rather than applied throughout:
 /// 'getStructuredForStatementTransferFns' switches it on for every loop body --
-/// a body is innermost until proven otherwise -- and
-/// 'getStatementListTransferFns' switches it off again for everything following
-/// a nested loop, exactly where the enclosing loop stops being innermost.
+/// a body is innermost until proven otherwise -- along with the condition that
+/// body inherits from, and 'getStatementListTransferFns' switches it off again
+/// for everything following a nested loop, exactly where the enclosing loop
+/// stops being innermost.
 ///
 /// Note that all of this only bounds the II from below, and that the II of a
 /// loop containing another loop is dominated by the inner loop's execution
@@ -258,7 +255,7 @@ private:
 class ExactIITypeSystem final
     : public ConjunctionTypeSystemBase<
           ExactIITypeSystem, SpineTypeSystem, detail::LoopStructureTypeSystem,
-          OptionalTypeSystem<detail::LoopMemoryTypeSystem>> {
+          OptionalTypeSystem<detail::LoopDependencyTypeSystem>> {
 public:
   /// Constructs a type system that makes every scalar assignment in an
   /// innermost loop carry a recurrence of about 'targetII' cycles, using the
@@ -271,17 +268,23 @@ public:
             SpineTypeSystem(random, latencies, targetPeriodNs,
                             maxOffSpineDepth),
             detail::LoopStructureTypeSystem(),
-            detail::LoopMemoryTypeSystem()),
+            detail::LoopDependencyTypeSystem()),
         latencies(latencies), targetII(targetII) {}
 
-  /// Additionally rejects, as the target of an innermost-loop assignment, a
-  /// type no spine can be grown out of, so that a recurrence always gets off
-  /// the ground. This crosses the two sub type systems -- whether the type is
-  /// such a target is the loop structure's business, whether a spine fits is
-  /// the spine's -- which a 'discard' may do because it is handed every
-  /// sub-context at once.
+  /// Additionally rejects, as the type of a freshly created target of an
+  /// innermost-loop assignment, one no spine can be grown out of, so that a
+  /// recurrence always gets off the ground. This crosses the two sub type
+  /// systems -- whether the type is such a target's is the loop structure's
+  /// business, whether a spine fits is the spine's -- which a 'discard' may do
+  /// because it is handed every sub-context at once.
   bool discardScalarType(const ast::ScalarType &scalarType,
                          const Context &context);
+
+  /// Rejects an already existing variable as the target of an innermost-loop
+  /// assignment for the same reason, its type being fixed rather than drawn
+  /// (which is what 'discardScalarType' above sees).
+  bool discardExistingScalarParameter(const ast::ScalarParameter &parameter,
+                                      const Context &context);
 
   /// Starts a spine of the target II for the right-hand side of every scalar
   /// assignment in a loop that is still innermost, pinned to the assignment's
@@ -289,14 +292,14 @@ public:
   TransferFnArray<ast::ScalarAssignmentStatement>
   getScalarAssignmentStatementTransferFns() override;
 
-  /// Switches the memory type system on for the body of every loop, which is
-  /// also what opens the fresh per-loop scope its disjointness is enforced
+  /// Switches the dependency type system on for the body of every loop, which
+  /// is also what opens the fresh per-loop scope its disjointness is enforced
   /// within.
   TransferFnArray<ast::StructuredForStatement>
   getStructuredForStatementTransferFns() override;
 
-  /// Switches the memory type system off for the statements following a nested
-  /// loop, which is where the enclosing loop stops being innermost.
+  /// Switches the dependency type system off for the statements following a
+  /// nested loop, which is where the enclosing loop stops being innermost.
   TransferFnArray<ast::StatementList> getStatementListTransferFns() override;
 
 private:
@@ -312,6 +315,19 @@ private:
   /// spine's path just like the delay of the operators the spine picks itself.
   double getLoopMuxDelayNs(ast::PrimitiveType type) const {
     return latencies.getLoopMuxTiming(type).dataDelayNs;
+  }
+
+  /// Returns whether an assignment to a target of 'type' can get a recurrence
+  /// off the ground at all, i.e. whether some modeled operator of that type may
+  /// follow the spine's root. This is a far cry from proving the II exactly
+  /// realizable.
+  bool canCarryRecurrence(const ast::ScalarType &type) const {
+    const auto *primitive = llvm::dyn_cast<ast::PrimitiveType>(type);
+    if (!primitive)
+      return false;
+
+    return getTypeSystem<SpineTypeSystem>().canGrowSpine(
+        *primitive, targetII, getLoopMuxDelayNs(*primitive));
   }
 
   const SpineLatencyModel &latencies;

@@ -89,8 +89,8 @@ public:
   /// is never both read and written and thus never served by an LSQ (whose load
   /// latency is larger, see the '+3' compensation in
   /// 'TimingDatabase::getLatency'). Note that this is stricter than the
-  /// per-loop read/write disjointness 'LoopMemoryTypeSystem' applies to arrays
-  /// in general.
+  /// per-loop read/write disjointness 'LoopDependencyTypeSystem' applies to
+  /// arrays in general.
   std::optional<SpineNodeTiming>
   getArrayReadTiming(ast::PrimitiveType type) const;
 

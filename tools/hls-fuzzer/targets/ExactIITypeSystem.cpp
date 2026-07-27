@@ -6,28 +6,76 @@ using namespace dynamatic::gen::detail;
 
 namespace {
 
-/// The memory type system as it is conjoined into 'ExactIITypeSystem', i.e.
+/// The dependency type system as it is conjoined into 'ExactIITypeSystem', i.e.
 /// wrapped so it can be switched on and off, and its typing context.
-using LoopMemory = OptionalTypeSystem<LoopMemoryTypeSystem>;
-using LoopMemoryContext = LoopMemory::Context;
+using LoopDependency = OptionalTypeSystem<LoopDependencyTypeSystem>;
+using LoopDependencyContext = LoopDependency::Context;
 
 template <std::size_t... deps>
 using ListTransferFn =
-    TransferFn<LoopMemoryContext, ast::StatementList, deps...>;
+    TransferFn<LoopDependencyContext, ast::StatementList, deps...>;
 
 using ListOutputTransferFn =
-    OutputTransferFn<LoopMemoryContext, ast::StatementList, INPUT_DEPENDENCY,
-                     ast::StatementList::STATEMENT>;
+    OutputTransferFn<LoopDependencyContext, ast::StatementList,
+                     INPUT_DEPENDENCY, ast::StatementList::STATEMENT>;
 
-/// Returns 'context' with the arrays the head statement of a list accessed
+/// Returns 'context' with the variables the head statement of a list accessed
 /// merged in, so that everything generated after the head sees them. Both
 /// contexts may be disabled, in which case there is nothing to merge.
-LoopMemoryContext mergeHead(LoopMemoryContext context,
-                            const LoopMemoryContext &head) {
+LoopDependencyContext mergeHead(LoopDependencyContext context,
+                                const LoopDependencyContext &head) {
   if (!context || !head)
     return context;
 
   return context->merge(*head);
+}
+
+/// Returns the transfer functions of a loop, taken from the dependency type
+/// system, with the ones of the subelements that are subject to the loop's
+/// disjointness -- its condition and its body -- wrapped so that they switch
+/// the type system on where it is still off. Where it is already on, the type
+/// system's own transfer function runs and does the same to the scope it
+/// inherits from the enclosing loop.
+///
+/// The condition has to be switched on alongside the body: a body inherits what
+/// its loop's condition reads, so the reads of a loop whose condition is not
+/// tracked would be invisible to it (see 'LoopDependencyTypeSystem').
+TransferFnArray<ast::StructuredForStatement>
+enableForLoop(TransferFnArray<ast::StructuredForStatement> transferFns) {
+  constexpr std::size_t END = ast::StructuredForStatement::END;
+  constexpr std::size_t STEP = ast::StructuredForStatement::STEP;
+  constexpr std::size_t BODY = ast::StructuredForStatement::BODY;
+
+  auto enableCondition = [](OpaqueTransferFn<ast::StructuredForStatement> fn) {
+    return std::move(fn).wrap<LoopDependencyContext, INPUT_DEPENDENCY>(
+        [](auto &&wrapped,
+           const LoopDependencyContext &input) -> LoopDependencyContext {
+          if (input)
+            return wrapped();
+
+          return LoopDependencyTypeSystem::enterLoopCondition({});
+        });
+  };
+
+  std::get<END>(transferFns) =
+      enableCondition(std::move(std::get<END>(transferFns)));
+  std::get<STEP>(transferFns) =
+      enableCondition(std::move(std::get<STEP>(transferFns)));
+  std::get<BODY>(transferFns) =
+      std::move(std::get<BODY>(transferFns))
+          .wrap<LoopDependencyContext, INPUT_DEPENDENCY, END, STEP>(
+              [](auto &&wrapped, const LoopDependencyContext &input,
+                 const LoopDependencyContext &end, const ast::Expression &,
+                 const LoopDependencyContext &step,
+                 const ast::Expression &) -> LoopDependencyContext {
+                if (input)
+                  return wrapped();
+
+                // The condition was switched on above, so what it read is
+                // known even though nothing else here is constrained yet.
+                return LoopDependencyTypeSystem::enterLoopBody({}, *end, *step);
+              });
+  return transferFns;
 }
 
 } // namespace
@@ -192,16 +240,22 @@ bool ExactIITypeSystem::discardScalarType(const ast::ScalarType &scalarType,
   if (ConjunctionTypeSystemBase::discardScalarType(scalarType, context))
     return true;
 
-  const auto *primitive = llvm::dyn_cast<ast::PrimitiveType>(scalarType);
-  if (!primitive ||
-      !std::get<LoopStructureTypingContext>(context).isLoopAssignmentTarget)
+  if (!std::get<LoopStructureTypingContext>(context).isLoopAssignmentTarget)
     return false;
 
-  // The assignment must be able to get a recurrence off the ground out of the
-  // operators of its target's own type. This is a far cry from proving the II
-  // exactly realizable.
-  return !getTypeSystem<SpineTypeSystem>().canGrowSpine(
-      *primitive, targetII, getLoopMuxDelayNs(*primitive));
+  return !canCarryRecurrence(scalarType);
+}
+
+bool ExactIITypeSystem::discardExistingScalarParameter(
+    const ast::ScalarParameter &parameter, const Context &context) {
+  if (ConjunctionTypeSystemBase::discardExistingScalarParameter(parameter,
+                                                                context))
+    return true;
+
+  if (!std::get<LoopStructureTypingContext>(context).isLoopAssignmentTarget)
+    return false;
+
+  return !canCarryRecurrence(parameter.getDataType());
 }
 
 TransferFnArray<ast::ScalarAssignmentStatement>
@@ -255,17 +309,15 @@ ExactIITypeSystem::getStructuredForStatementTransferFns() {
   return combineGetTransferFns<ast::StructuredForStatement>(
       [&](auto &&typeSystem) {
         if constexpr (std::is_same_v<std::decay_t<decltype(typeSystem)>,
-                                     LoopMemory>) {
+                                     LoopDependency>) {
           // Every loop body is innermost until it nests a loop of its own, so
-          // the memory type system is switched on for all of them (and off
+          // the dependency type system is switched on for all of them (and off
           // again by 'getStatementListTransferFns' as soon as a nested loop
-          // appears). The default context it is enabled with is empty, which is
-          // also what makes the body a fresh scope: an array read in the
-          // enclosing loop may be written in this one.
-          return LoopMemory::enableTypeSystemFor<
-              ast::StructuredForStatement, ast::StructuredForStatement::BODY>(
-              typeSystem.getStructuredForStatementTransferFns(),
-              LoopMemoryTypingContext());
+          // appears). The context a body starts out with is empty but for what
+          // the loop's condition reads, which is what makes it a fresh scope: a
+          // variable read in the enclosing loop may be written in this one.
+          return enableForLoop(
+              typeSystem.getStructuredForStatementTransferFns());
         } else {
           return typeSystem.getStructuredForStatementTransferFns();
         }
@@ -276,8 +328,8 @@ TransferFnArray<ast::StatementList>
 ExactIITypeSystem::getStatementListTransferFns() {
   return combineGetTransferFns<ast::StatementList>([&](auto &&typeSystem) {
     if constexpr (std::is_same_v<std::decay_t<decltype(typeSystem)>,
-                                 LoopMemory>) {
-      // Note that these replace the memory type system's transfer functions
+                                 LoopDependency>) {
+      // Note that these replace the dependency type system's transfer functions
       // rather than wrapping them: this is the one place where it is switched
       // *off*, and 'OptionalTypeSystem' assumes that everything below an
       // enabled AST node stays enabled.
@@ -286,14 +338,15 @@ ExactIITypeSystem::getStatementListTransferFns() {
           // is subject to the disjointness if and only if the list is.
           /*statement=*/
           ListTransferFn<INPUT_DEPENDENCY>(
-              [](LoopMemoryContext context) { return context; }),
+              [](LoopDependencyContext context) { return context; }),
           /*statement list=*/
           ListTransferFn<INPUT_DEPENDENCY, ast::StatementList::STATEMENT>(
-              [](LoopMemoryContext context, const LoopMemoryContext &headOutput,
-                 const ast::Statement &head) -> LoopMemoryContext {
+              [](LoopDependencyContext context,
+                 const LoopDependencyContext &headOutput,
+                 const ast::Statement &head) -> LoopDependencyContext {
                 // The enclosing loop stops being innermost at its first nested
                 // loop; the statements after it are plain straight-line code
-                // whose memory accesses no longer distort a measured II.
+                // whose accesses no longer distort a measured II.
                 if (llvm::isa<ast::StructuredForStatement>(head))
                   return std::nullopt;
 
@@ -305,8 +358,8 @@ ExactIITypeSystem::getStatementListTransferFns() {
           // scope altogether.
           /*output=*/
           ListOutputTransferFn([](const ast::StatementList &,
-                                  LoopMemoryContext context,
-                                  const LoopMemoryContext &headOutput) {
+                                  LoopDependencyContext context,
+                                  const LoopDependencyContext &headOutput) {
             return mergeHead(std::move(context), headOutput);
           }),
       };
