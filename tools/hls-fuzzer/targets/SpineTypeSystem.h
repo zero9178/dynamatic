@@ -50,7 +50,7 @@ struct SpineTypingContext {
   /// Name of the variable the spine must end in, or empty if the spine may end
   /// in whatever the generator draws. Set for as long as an AST node within a
   /// *pinned* spine expression is being generated, on the spine or off it (see
-  /// 'SpineTypeSystem::startSpine').
+  /// 'SpineTypeSystem::startLatencyPath').
   std::string terminal;
 };
 
@@ -63,13 +63,13 @@ struct SpineTypingContext {
 /// in 'SpineLatencyModel') from it, and the leaf is what ends the spine.
 ///
 /// A spine may be *pinned* to a terminal: the name of the variable it has to
-/// end in (see 'startSpine'). A pinned spine expression then depends on exactly
-/// one variable -- the terminal, read once, at the spine's leaf -- which is
-/// what makes it usable as a self-contained dependency of a known length, a
-/// loop-carried recurrence being the reason this type system exists. Everything
-/// hanging off a pinned spine therefore reads no scalar variable at all, array
-/// reads taking their place. An unpinned spine promises only the latency and
-/// ends in whatever the generator draws.
+/// end in (see 'startLatencyPath'). A pinned spine expression then depends on
+/// exactly one variable -- the terminal, read once, at the spine's leaf --
+/// which is what makes it usable as a self-contained dependency of a known
+/// length, a loop-carried recurrence being the reason this type system exists.
+/// Everything hanging off a pinned spine therefore reads no scalar variable at
+/// all, array reads taking their place. An unpinned spine promises only the
+/// latency and ends in whatever the generator draws.
 ///
 /// Nothing here knows what a spine is grown *for*: where spines start, what
 /// they close through and what their terminal is are all decided by whoever
@@ -134,7 +134,7 @@ struct SpineTypingContext {
 /// Delay is only accounted for along the spine itself: the combinational paths
 /// walked are the spine's own operators plus whatever comes with them (the
 /// masking of an array index on it, and whatever the caller closes the spine
-/// through, see 'startSpine'). Delay elsewhere in the circuit is not
+/// through, see 'startLatencyPath'). Delay elsewhere in the circuit is not
 /// modeled, which is sound as long as buffer placement prefers to cut a path
 /// that is not on a spine -- it can do so without costing any loop throughput,
 /// whereas cutting a spine costs the very initiation interval it is optimizing.
@@ -173,8 +173,11 @@ public:
   /// the spine's root, given that 'initialDelayNs' already sits on the path
   /// that root drives. This is a far cry from proving the latency exactly
   /// realizable.
-  bool canGrowSpine(ast::PrimitiveType type, std::size_t latency,
-                    double initialDelayNs) const {
+  ///
+  /// One half of the interface a latency type system offers 'ExactIITypeSystem'
+  /// (see that class); 'startLatencyPath' below is the other.
+  bool canRealizeLatency(ast::PrimitiveType type, std::size_t latency,
+                         double initialDelayNs) const {
     SpineState state{latency, initialDelayNs};
     for (ast::BinaryExpression::Op op : enumRange<ast::BinaryExpression::Op>())
       if (advance(state, latencies.getBinaryTiming(op, type)))
@@ -197,11 +200,11 @@ public:
   /// 'initialDelayNs' is the combinational delay already on the path the
   /// spine's root drives, i.e. of whatever the caller closes the spine through.
   /// It is charged to the spine like the delay of any operator on it.
-  static SpineTypingContext startSpine(SpineTypingContext context,
-                                       ast::PrimitiveType type,
-                                       std::size_t latency,
-                                       llvm::StringRef terminal,
-                                       double initialDelayNs) {
+  static SpineTypingContext startLatencyPath(SpineTypingContext context,
+                                             ast::PrimitiveType type,
+                                             std::size_t latency,
+                                             llvm::StringRef terminal,
+                                             double initialDelayNs) {
     context.spineType = type;
     context.remainingLatency = latency;
     context.spineDelayNs = initialDelayNs;

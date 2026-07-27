@@ -19,8 +19,8 @@
 namespace dynamatic::gen {
 /// Type system for the '--resource-sharing' target.
 /// Generates with the same limits as the 'RandomCTypeSystem' -- save for the
-/// expression depth a recurrence spine needs, see 'MAX_EXPRESSION_DEPTH' --
-/// except that it additionally conjoins:
+/// expression depth a recurrence needs, see 'MAX_EXPRESSION_DEPTH' -- except
+/// that it additionally conjoins:
 /// * The 'SequenceLoopGeneratorTypeSystem', which forces the start value of
 ///   every structured for loop to be 0 and its end value to be of the form
 ///   '<variable> & 0x7'.
@@ -38,34 +38,39 @@ class ResourceSharingTypeSystem final
     : public ConjunctionTypeSystemBase<
           ResourceSharingTypeSystem, DynamaticTypeSystem, LimitTypeSystem,
           TerminationTypeSystem, SequenceLoopGeneratorTypeSystem,
-          /*SharingAffinityTypeSystem,*/ ExactIITypeSystem> {
+          /*SharingAffinityTypeSystem,*/
+          ExactIITypeSystem<ExpressionLatencyTypeSystem>> {
   /// Inclusive bounds of the uniformly drawn initiation interval every
   /// innermost loop of a generated program is built for.
   constexpr static std::size_t MIN_TARGET_II = 1;
   constexpr static std::size_t MAX_TARGET_II = 12;
 
-  /// Maximum expression depth. Deeper than the shared limit as a spine spends
-  /// depth on the operators realizing the target II, which this limit must
-  /// comfortably exceed so it never cuts a spine short. A pipelined operator
+  /// Maximum expression depth. Deeper than the shared limit as a recurrence
+  /// spends depth on the operators realizing the target II, which this limit
+  /// must comfortably exceed so it never cuts one short. A pipelined operator
   /// costs one level per cycle it covers (an integer load chain being the
   /// deepest at one level per cycle), but a *combinational* one has to be
   /// repeated until its accumulated delay no longer meets the clock period,
   /// which takes up to eight levels per cycle at the periods and delays the
   /// components are characterized with. Such a run is only ever needed for the
   /// cycles no pipelined operator can cover -- at most two, the largest gap a
-  /// floating-point multiplication's latency leaves -- so a spine needs about
-  /// 'MAX_TARGET_II + 16' levels in the worst case it is expected to reach, and
-  /// this leaves some slack on top.
+  /// floating-point multiplication's latency leaves -- so a recurrence needs
+  /// about 'MAX_TARGET_II + 16' levels in the worst case it is expected to
+  /// reach, and this leaves some slack on top.
   ///
-  /// Everything hanging off a spine is kept at the shared depth by
-  /// 'MAX_OFF_SPINE_EXPRESSION_DEPTH', which is what keeps expressions from
+  /// It is also the depth budget the latency type system plans within, so a
+  /// plan is never drawn that the generator could not grow deep enough to place
+  /// (see 'LatencyPlanner').
+  ///
+  /// Everything hanging off a recurrence is kept at the shared depth by
+  /// 'MAX_OFF_PATH_EXPRESSION_DEPTH', which is what keeps expressions from
   /// growing exponentially with the II.
   constexpr static std::size_t MAX_EXPRESSION_DEPTH = MAX_TARGET_II + 24;
 
   /// Maximum depth of the expressions hanging off a recurrence. Matches the
   /// expression depth the '--random-c' target generates with, so that ordinary
   /// expressions are bounded identically in both targets.
-  constexpr static std::size_t MAX_OFF_SPINE_EXPRESSION_DEPTH =
+  constexpr static std::size_t MAX_OFF_PATH_EXPRESSION_DEPTH =
       RandomCTypeSystem::getLimitOptions().maxExpressionDepth;
 
 public:
@@ -100,8 +105,18 @@ private:
             }()),
             TerminationTypeSystem(random), SequenceLoopGeneratorTypeSystem(),
             /*SharingAffinityTypeSystem(),*/
-            ExactIITypeSystem(random, latencies, TARGET_CLOCK_PERIOD_NS,
-                              targetII, MAX_OFF_SPINE_EXPRESSION_DEPTH)),
+            // Recurrences are built by the *planning* latency type system: it
+            // decides which operators an expression of the target II is to
+            // contain before generating it, rather than growing one greedily.
+            // Swapping it for a 'SpineTypeSystem(random, latencies,
+            // TARGET_CLOCK_PERIOD_NS, MAX_OFF_PATH_EXPRESSION_DEPTH)' here and
+            // in the base class above is what compares the two approaches.
+            ExactIITypeSystem<ExpressionLatencyTypeSystem>(
+                ExpressionLatencyTypeSystem(random, latencies,
+                                            TARGET_CLOCK_PERIOD_NS,
+                                            MAX_OFF_PATH_EXPRESSION_DEPTH,
+                                            MAX_EXPRESSION_DEPTH),
+                latencies, targetII)),
         targetII(targetII) {}
 
   std::size_t targetII;

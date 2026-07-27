@@ -1,0 +1,16 @@
+// Same as 'reproduce.test', for the '--resource-sharing' target: its programs
+// are the only ones whose generation reads the timing database and draws a
+// latency plan for every recurrence (see 'ExpressionLatencyTypeSystem'), so
+// regenerating one from its reproducer is what pins both down.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: cd %t && hls-fuzzer --target resource-sharing --num-programs 1 -j 1 --single-process --no-verify
+// RUN: mv %t/thread0/test.c %t/thread0/expected.c
+
+// RUN: hls-fuzzer --reproduce %t/thread0 --no-verify
+// RUN: diff %t/thread0/test.c %t/thread0/expected.c
+
+// The initiation interval every recurrence was planned for is recorded in the
+// generated source, and a recurrence is what makes the program worth generating
+// for this target at all.
+// RUN: FileCheck %s < %t/thread0/test.c
+// CHECK: Loops generated for an initiation interval of {{[0-9]+}}.
