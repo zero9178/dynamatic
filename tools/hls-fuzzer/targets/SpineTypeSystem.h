@@ -63,13 +63,14 @@ struct SpineTypingContext {
 /// in 'SpineLatencyModel') from it, and the leaf is what ends the spine.
 ///
 /// A spine may be *pinned* to a terminal: the name of the variable it has to
-/// end in (see 'startLatencyPath'). A pinned spine expression then depends on
-/// exactly one variable -- the terminal, read once, at the spine's leaf --
-/// which is what makes it usable as a self-contained dependency of a known
-/// length, a loop-carried recurrence being the reason this type system exists.
-/// Everything hanging off a pinned spine therefore reads no scalar variable at
-/// all, array reads taking their place. An unpinned spine promises only the
-/// latency and ends in whatever the generator draws.
+/// end in (see 'startLatencyPath'). A pinned spine expression then reads the
+/// terminal exactly once, at the spine's leaf, which is what makes it usable as
+/// a self-contained dependency of a known length -- a loop-carried recurrence
+/// being the reason this type system exists. Everything hanging off such a
+/// spine may read any *other* variable: within the loop the recurrence belongs
+/// to, a variable that is read and not written carries no dependency from one
+/// iteration to the next (see 'LoopDependencyTypeSystem'). An unpinned spine
+/// promises only the latency and ends in whatever the generator draws.
 ///
 /// Nothing here knows what a spine is grown *for*: where spines start, what
 /// they close through and what their terminal is are all decided by whoever
@@ -123,13 +124,13 @@ struct SpineTypingContext {
 /// latency.
 ///
 /// Everything that hangs off the spine (the other operand of each of its
-/// operators) stays a freely generated expression -- bar the scalar reads a
-/// pinned spine rules out -- so programs keep their diversity: only one path
-/// through each expression is prescribed. Because a
-/// spine may need to be deeper than an expression would otherwise be allowed to
-/// grow, the depth of everything hanging off it is limited separately (see the
-/// constructor's 'maxOffSpineDepth'), which is what keeps a program's size
-/// independent of the latency it is generated for.
+/// operators) stays a freely generated expression -- bar the reads of the
+/// terminal a pinned spine rules out -- so programs keep their diversity: only
+/// one path through each expression is prescribed. Because a spine may need to
+/// be deeper than an expression would otherwise be allowed to grow, the depth
+/// of everything hanging off it is limited separately (see the constructor's
+/// 'maxOffSpineDepth'), which is what keeps a program's size independent of the
+/// latency it is generated for.
 ///
 /// Delay is only accounted for along the spine itself: the combinational paths
 /// walked are the spine's own operators plus whatever comes with them (the
@@ -308,8 +309,8 @@ public:
     return Super::discardConstant(constant, context);
   }
 
-  /// Keeps a pinned spine expression dependent on its terminal and on nothing
-  /// else (see the class comment).
+  /// Keeps the *spine* of a pinned spine expression dependent on its terminal
+  /// and on nothing else (see the class comment).
   bool discardExistingScalarParameter(const ast::ScalarParameter &parameter,
                                       const SpineTypingContext &context) {
     if (Super::discardExistingScalarParameter(parameter, context))
@@ -326,19 +327,26 @@ public:
       // the wanted latency.
       return parameter.getName() != context.terminal;
 
-    // Off the spine but inside a pinned spine expression: read no scalar
-    // variable at all. The terminal would form a second, shorter path to
-    // itself, and any other variable would make the expression depend on more
-    // than the one variable it promises to.
-    return true;
+    // Off the spine but inside a pinned spine expression: any variable but the
+    // terminal may be read, for the same reasons it may be in a planned
+    // expression -- reading the terminal again would give it a second path to
+    // itself of an unplanned length, while any other variable is one the
+    // enclosing loop does not write and therefore carries no dependency from
+    // one iteration to the next (see
+    // 'ExpressionLatencyTypeSystem::discardExistingScalarParameter', which this
+    // is deliberately identical to: the two latency systems are compared
+    // against each other and must differ in nothing but how they realize a
+    // latency).
+    return parameter.getName() == context.terminal;
   }
 
-  /// Discards fresh variables anywhere within a pinned spine expression: the
-  /// spine's leaf must read the (necessarily already existing) terminal, and
-  /// the freely generated parts read no scalar variable at all.
+  /// Discards fresh variables on the spine of a pinned expression: its leaf
+  /// must read the (necessarily already existing) terminal. Off the spine a
+  /// fresh variable is a fresh kernel parameter, which the loop by construction
+  /// only reads and which no optimization can see through.
   static bool
   discardFreshScalarParameter(const SpineTypingContext &context) {
-    return !context.terminal.empty();
+    return !context.terminal.empty() && context.remainingLatency.has_value();
   }
 
   /// Minimum number of elements of an array a spine loads from. The spine is
@@ -589,13 +597,6 @@ public:
   ProbabilityTable<AbstractTypeSystem::ExpressionKey>
   getExpressionProbabilityTable(const SpineTypingContext &context) const {
     ProbabilityTable<AbstractTypeSystem::ExpressionKey> table;
-    // Off a spine but inside a pinned spine expression, encourage array reads:
-    // they are the encouraged leaf of the freely generated parts, which read no
-    // scalar variable at all (see 'discardExistingScalarParameter' and
-    // 'ARRAY_READ_WEIGHT').
-    if (!context.terminal.empty() && !context.remainingLatency)
-      table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
-
     if (!context.remainingLatency || *context.remainingLatency == 0)
       return table;
 
@@ -634,20 +635,6 @@ protected:
   }
 
 private:
-  /// Weight, relative to the default, given to array reads off a spine but
-  /// inside a pinned spine expression, where it makes them the encouraged leaf
-  /// of the freely generated parts (which read no scalar variable at all).
-  ///
-  /// Deliberately not applied on a spine: it used to be, back when a spine load
-  /// usually had no array it could legally use and the weight was really
-  /// compensating for how often it was discarded. Now that a spine can create
-  /// the array it loads from, the same weight would make almost every step of
-  /// an integer spine a load and leave it with no multiplications at all --
-  /// which are the very operators the '--resource-sharing' target this exists
-  /// for wants to see shared. The continuation weights below are all a spine
-  /// needs.
-  constexpr static std::size_t ARRAY_READ_WEIGHT = 16;
-
   /// Weight, relative to the default, given to the expressions that can
   /// continue a spine which still has latency to cover. Large enough that
   /// ending the spine early -- always legal, and left at the default weight --

@@ -36,6 +36,7 @@ add_llvm_executable(hls-fuzzer
         statistics/StallStatistic.cpp
         targets/BitwidthOptimizationsTarget.cpp
         targets/BitwidthTypeSystem.cpp
+        targets/DisableTrivialOptTypeSystem.cpp
         targets/DynamaticTypeSystem.cpp
         targets/ExactIITypeSystem.cpp
         targets/LatencyPlan.cpp

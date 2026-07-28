@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
 #include "hls-fuzzer/BasicCGenerator.h"
+#include "hls-fuzzer/LimitTypeSystem.h"
 #include "hls-fuzzer/ProbabilityTable.h"
 #include "hls-fuzzer/TypeSystem.h"
+#include "hls-fuzzer/targets/DisableTrivialOptTypeSystem.h"
 #include "hls-fuzzer/statistics/CFGComplexityStatistic.h"
+#include "hls-fuzzer/statistics/ExactIIStatistic.h"
 #include "hls-fuzzer/statistics/IIStatistic.h"
 #include "hls-fuzzer/statistics/StallStatistic.h"
 
@@ -219,6 +222,44 @@ II_INSTRUMENT: loop=once depth=1/1 II=n/a iterations=1
   viaOriginal.merge(statistic);
   viaOriginal.merge(statistic);
   EXPECT_EQ(printed(viaParsed), printed(viaOriginal));
+
+  std::filesystem::remove_all(dir);
+}
+
+// How often a loop is activated is a property of the nest around it, not of the
+// II system, so a loop has to count once no matter how many activation windows
+// the monitor reported for it.
+TEST(ExactIIStatisticTest, EachLoopContributesTheMedianOfItsWindows) {
+  // 'inner' is activated four times; its median II is 3, the outlying window of
+  // 9 (too few iterations to reach the steady state) must not move it. 'outer'
+  // is not innermost and 'undrained' was not seen to the end, so both are
+  // dropped entirely.
+  std::filesystem::path dir = writeSimReport("exact-ii-statistic", R"(
+II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
+II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
+II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
+II_INSTRUMENT: loop=inner drained=true depth=2/2 II=9.00 iterations=2
+II_INSTRUMENT: loop=outer drained=true depth=1/2 II=20.00 iterations=4
+II_INSTRUMENT: loop=undrained drained=false depth=1/1 II=17.00 iterations=4
+II_INSTRUMENT: loop=other drained=true depth=1/1 II=5.00 iterations=9
+)");
+
+  ExactIIStatistic statistic;
+  statistic.update(/*wanted=*/3, dir);
+
+  // Two loops, each once: 'inner' at its median of 3 (a perfect hit) and
+  // 'other' at 5.
+  std::string out = printed(statistic);
+  EXPECT_NE(out.find("gathered over 2 loops"), std::string::npos) << out;
+  EXPECT_NE(out.find("achieved II=3.00: 1 occurrence(s)"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("achieved II=5.00: 1 occurrence(s)"), std::string::npos)
+      << out;
+  EXPECT_EQ(out.find("achieved II=9.00"), std::string::npos) << out;
+  EXPECT_NE(out.find("distance=0.00: 1 occurrence(s)"), std::string::npos)
+      << out;
+
+  EXPECT_EQ(printed(roundTrip(statistic)), out);
 
   std::filesystem::remove_all(dir);
 }
@@ -452,3 +493,159 @@ using MyTypes = ::testing::Types<PlusOfTwoParamOnlyTypeSystem,
                                  ReturnArrayConstantOnlyTypeSystem>;
 #pragma clang diagnostic ignored "-Wvariadic-macro-arguments-omitted"
 INSTANTIATE_TYPED_TEST_SUITE_P(All, TypeSystemTest, MyTypes);
+
+namespace {
+/// A generator constrained by nothing but the size limits and the
+/// trivial-optimization bans, i.e. the freest generator whose multiplications
+/// the compiler still cannot rewrite away.
+class DisableTrivialOptOnlyTypeSystem final
+    : public gen::ConjunctionTypeSystemBase<DisableTrivialOptOnlyTypeSystem,
+                                            gen::LimitTypeSystem,
+                                            gen::DisableTrivialOptTypeSystem> {
+public:
+  explicit DisableTrivialOptOnlyTypeSystem(Randomly &random)
+      : ConjunctionTypeSystemBase(gen::LimitTypeSystem(random, {}),
+                                  gen::DisableTrivialOptTypeSystem()) {}
+};
+
+/// Returns whether '--arith-reduce-strength' replaces a multiplication by
+/// 'expression' with a tree of shifts and adds, i.e. whether it is a
+/// strength-reducible constant or a chain of casts around one (see
+/// 'MulStrengthReductionTypeSystem').
+bool isStrengthReducibleOperand(const ast::Expression &expression) {
+  if (const auto *constant = llvm::dyn_cast<ast::Constant>(expression))
+    return gen::detail::MulStrengthReductionTypeSystem::
+        isStrengthReducibleMultiplier(*constant);
+
+  if (const auto *cast = llvm::dyn_cast<ast::CastExpression>(expression))
+    return isStrengthReducibleOperand(cast->getExpression());
+
+  return false;
+}
+
+/// Returns whether 'expression' is one the type system takes to be zero or one,
+/// i.e. one a multiplication by which LLVM's instruction combiner may fold into
+/// a select (see 'MulSelectFoldTypeSystem').
+bool isBooleanValuedOperand(const ast::Expression &expression) {
+  if (const auto *binary = llvm::dyn_cast<ast::BinaryExpression>(expression)) {
+    if (gen::detail::MulSelectFoldTypeSystem::isComparison(binary->getOp()))
+      return true;
+
+    switch (binary->getOp()) {
+    case ast::BinaryExpression::BitAnd:
+    case ast::BinaryExpression::BitOr:
+    case ast::BinaryExpression::BitXor:
+      return isBooleanValuedOperand(binary->getLhs()) ||
+             isBooleanValuedOperand(binary->getRhs());
+    default:
+      return false;
+    }
+  }
+
+  if (const auto *unary = llvm::dyn_cast<ast::UnaryExpression>(expression))
+    return unary->getOp() == ast::UnaryExpression::BoolNot;
+
+  if (const auto *cast = llvm::dyn_cast<ast::CastExpression>(expression))
+    return isBooleanValuedOperand(cast->getExpression());
+
+  if (const auto *conditional =
+          llvm::dyn_cast<ast::ConditionalExpression>(expression))
+    return isBooleanValuedOperand(conditional->getTrueVal()) ||
+           isBooleanValuedOperand(conditional->getFalseVal());
+
+  return false;
+}
+
+/// Checks every multiplication in 'expression' against what
+/// 'DisableTrivialOptTypeSystem' promises about its operands, and counts the
+/// multiplications seen into 'numMuls' so that a test can tell a promise that
+/// was upheld from a program that has no multiplication in it at all.
+///
+/// Note that the AST is walked here rather than with an 'ASTVisitor', which
+/// visits no scalar assignment at all and would thus miss the statement most
+/// multiplications sit in.
+void checkMuls(const ast::Expression &expression, unsigned &numMuls) {
+  if (const auto *binary = llvm::dyn_cast<ast::BinaryExpression>(expression)) {
+    if (binary->getOp() == ast::BinaryExpression::Mul) {
+      numMuls++;
+      for (const ast::Expression *operand :
+           {&binary->getLhs(), &binary->getRhs()}) {
+        std::string mul;
+        llvm::raw_string_ostream os(mul);
+        os << *binary;
+        EXPECT_FALSE(isStrengthReducibleOperand(*operand)) << mul;
+        EXPECT_FALSE(isBooleanValuedOperand(*operand)) << mul;
+      }
+    }
+    checkMuls(binary->getLhs(), numMuls);
+    checkMuls(binary->getRhs(), numMuls);
+    return;
+  }
+
+  if (const auto *unary = llvm::dyn_cast<ast::UnaryExpression>(expression)) {
+    checkMuls(unary->getExpression(), numMuls);
+    return;
+  }
+
+  if (const auto *cast = llvm::dyn_cast<ast::CastExpression>(expression)) {
+    checkMuls(cast->getExpression(), numMuls);
+    return;
+  }
+
+  if (const auto *conditional =
+          llvm::dyn_cast<ast::ConditionalExpression>(expression)) {
+    checkMuls(conditional->getCondition(), numMuls);
+    checkMuls(conditional->getTrueVal(), numMuls);
+    checkMuls(conditional->getFalseVal(), numMuls);
+    return;
+  }
+
+  if (const auto *arrayRead =
+          llvm::dyn_cast<ast::ArrayReadExpression>(expression))
+    checkMuls(arrayRead->getIndex(), numMuls);
+}
+
+void checkMuls(const ast::Statement &statement, unsigned &numMuls) {
+  if (const auto *assignment =
+          llvm::dyn_cast<ast::ScalarAssignmentStatement>(statement)) {
+    checkMuls(assignment->getValueExpression(), numMuls);
+    return;
+  }
+
+  if (const auto *assignment =
+          llvm::dyn_cast<ast::ArrayAssignmentStatement>(statement)) {
+    checkMuls(assignment->getIndexingExpression(), numMuls);
+    checkMuls(assignment->getValueExpression(), numMuls);
+    return;
+  }
+
+  const auto &loop = llvm::cast<ast::StructuredForStatement>(statement);
+  checkMuls(loop.getStart(), numMuls);
+  checkMuls(loop.getEnd(), numMuls);
+  checkMuls(loop.getStep(), numMuls);
+  for (const ast::Statement &child : loop.getStatements())
+    checkMuls(child, numMuls);
+}
+} // namespace
+
+// Whether the bans reach the operands of *every* multiplication is a property
+// of how their flags are threaded through the generator, which is what
+// generating whole programs and looking at their multiplications checks.
+TEST(DisableTrivialOptTest, NoMultiplicationHasATransparentOperand) {
+  unsigned numMuls = 0;
+  for (unsigned seed = 0; seed < 25; seed++) {
+    Randomly randomly(seed);
+    DisableTrivialOptOnlyTypeSystem typeSystem(randomly);
+    gen::BasicCGenerator generator(randomly, typeSystem);
+    ast::Function function = generator.generateFunction("test");
+
+    for (const ast::Statement &statement : function.statements)
+      checkMuls(statement, numMuls);
+    if (function.returnStatement)
+      checkMuls(function.returnStatement->getReturnValue(), numMuls);
+  }
+
+  // A generator emitting no multiplication at all would pass every check above
+  // without any of them having been put to the test.
+  EXPECT_GT(numMuls, 0u);
+}

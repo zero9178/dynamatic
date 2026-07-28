@@ -6,50 +6,13 @@
 #include "llvm/Support/LineIterator.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <map>
 #include <optional>
 
 using namespace dynamatic;
 
-/// Marker that 'ResourceSharingWorker::generate' writes the wanted II after,
-/// e.g. '// Loops generated for an initiation interval of 5.'. Kept in sync
-/// with the sentence there.
-static constexpr llvm::StringRef WANTED_II_MARKER =
-    "initiation interval of ";
-
-/// Reads the wanted II out of the '// Loops generated for an initiation
-/// interval of <N>.' comment in 'sourceFile', or nullopt if the file has no
-/// such comment.
-static std::optional<std::size_t>
-readWantedII(const std::filesystem::path &sourceFile) {
-  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
-      llvm::MemoryBuffer::getFile(sourceFile.string());
-  if (!buffer)
-    return std::nullopt;
-
-  for (llvm::line_iterator it(**buffer, /*SkipBlanks=*/true); !it.is_at_eof();
-       ++it) {
-    llvm::StringRef ref = *it;
-    size_t pos = ref.find(WANTED_II_MARKER);
-    if (pos == llvm::StringRef::npos)
-      continue;
-
-    llvm::StringRef digits =
-        ref.drop_front(pos + WANTED_II_MARKER.size()).take_while([](char c) {
-          return c >= '0' && c <= '9';
-        });
-    std::size_t wanted = 0;
-    if (!digits.getAsInteger(10, wanted))
-      return wanted;
-  }
-  return std::nullopt;
-}
-
-void ExactIIStatistic::update(const std::filesystem::path &sourceFile,
+void ExactIIStatistic::update(std::size_t wanted,
                               const std::filesystem::path &outputDir) {
-  std::optional<std::size_t> wanted = readWantedII(sourceFile);
-  if (!wanted)
-    return;
-
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
       llvm::MemoryBuffer::getFile((outputDir / "sim" / "report.txt").string());
   if (!buffer)
@@ -69,6 +32,12 @@ void ExactIIStatistic::update(const std::filesystem::path &sourceFile,
   // skipped: a loop that carries nothing from one iteration to the next (which
   // the type system does not attempt to give an II) has no II to compare
   // against, and neither has a window of a single iteration.
+  //
+  // The windows of one loop are collected here and only summarized into the
+  // histograms below, so that a loop counts once no matter how often it was
+  // activated. 'loop=<path>' is the loop's hierarchical instance path and thus
+  // identifies it within the program.
+  std::map<llvm::StringRef, Histogram<double>> windowsByLoop;
   for (llvm::line_iterator it(**buffer, /*SkipBlanks=*/true); !it.is_at_eof();
        ++it) {
     llvm::StringRef ref = *it;
@@ -113,8 +82,22 @@ void ExactIIStatistic::update(const std::filesystem::path &sourceFile,
     if (iiField->getAsDouble(ii))
       continue;
 
-    achievedByWanted[*wanted].add(ii);
-    distances.add(ii - static_cast<double>(*wanted));
+    std::optional<llvm::StringRef> loopField = field("loop=");
+    if (!loopField)
+      continue;
+
+    windowsByLoop[*loopField].add(ii);
+  }
+
+  // One sample per loop: the median over its activation windows. Taking the
+  // median rather than every window keeps a loop that a surrounding loop
+  // activates a hundred times from outweighing a loop that runs once, and
+  // discards the windows in which the loop happened to run too few iterations
+  // to reach its steady-state II.
+  for (const auto &[loop, windows] : windowsByLoop) {
+    double ii = windows.median();
+    achievedByWanted[wanted].add(ii);
+    distances.add(ii - static_cast<double>(wanted));
   }
 }
 

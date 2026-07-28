@@ -2,8 +2,11 @@ add_executable(
   hls-fuzzer-unit-tests
   TEST_SUITE.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/CFGComplexityStatistic.cpp
+  ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/ExactIIStatistic.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/IIStatistic.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/StallStatistic.cpp
+  ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/LimitTypeSystem.cpp
+  ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/targets/DisableTrivialOptTypeSystem.cpp
 )
 target_link_libraries(
   hls-fuzzer-unit-tests

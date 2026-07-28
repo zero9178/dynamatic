@@ -1,6 +1,7 @@
 #ifndef DYNAMATIC_HLS_FUZZER_TARGET_RESOURCESHARINGTYPESYSTEM
 #define DYNAMATIC_HLS_FUZZER_TARGET_RESOURCESHARINGTYPESYSTEM
 
+#include "DisableTrivialOptTypeSystem.h"
 #include "DynamaticTypeSystem.h"
 #include "ExactIITypeSystem.h"
 #include "RandomCTypeSystem.h"
@@ -34,10 +35,16 @@ namespace dynamatic::gen {
 ///   drawn anew for each generated program. Programs therefore spread over a
 ///   range of initiation intervals instead of clustering around the one II that
 ///   random generation happens to produce.
+/// * The 'DisableTrivialOptTypeSystem', which keeps the compiler from rewriting
+///   away the very operators a recurrence is built out of. Without it a
+///   recurrence realizes the latency it was planned for only by luck: an
+///   operator the compiler replaces by a cheaper equivalent one takes its
+///   planned cycles with it, and the loop's II collapses below the target.
 class ResourceSharingTypeSystem final
     : public ConjunctionTypeSystemBase<
           ResourceSharingTypeSystem, DynamaticTypeSystem, LimitTypeSystem,
           TerminationTypeSystem, SequenceLoopGeneratorTypeSystem,
+          DisableTrivialOptTypeSystem,
           /*SharingAffinityTypeSystem,*/
           ExactIITypeSystem<ExpressionLatencyTypeSystem>> {
   /// Inclusive bounds of the uniformly drawn initiation interval every
@@ -104,6 +111,7 @@ private:
               return options;
             }()),
             TerminationTypeSystem(random), SequenceLoopGeneratorTypeSystem(),
+            DisableTrivialOptTypeSystem(),
             /*SharingAffinityTypeSystem(),*/
             // Recurrences are built by the *planning* latency type system: it
             // decides which operators an expression of the target II is to

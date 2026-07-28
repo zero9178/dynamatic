@@ -44,9 +44,12 @@ if [[ ! -x "$HLS_FUZZER" ]]; then
   exit 1
 fi
 
-TARGETS=(random-c resource-sharing)
+TARGETS=(resource-sharing random-c)
 
 mkdir -p "$OUTPUT_DIR"
+# Each target runs with its working directory set to its own scratch directory,
+# so every path derived from OUTPUT_DIR has to be absolute to survive that 'cd'.
+OUTPUT_DIR="$(cd -- "$OUTPUT_DIR" &>/dev/null && pwd)"
 
 # Runs one target for DURATION, leaving its statistics in
 # "$OUTPUT_DIR/<target>.json".

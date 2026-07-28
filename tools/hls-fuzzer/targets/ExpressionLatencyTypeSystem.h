@@ -90,12 +90,16 @@ struct ExpressionLatencyTypingContext {
 ///
 /// The expression may be *pinned* to a terminal: the name of the variable its
 /// path has to end in (see 'startLatencyPath'). A pinned expression then
-/// depends on exactly one variable -- the terminal, read once, at the path's
-/// leaf -- which is what makes it usable as a self-contained dependency of a
-/// known length, a loop-carried recurrence being the reason this type system
-/// exists. Everything hanging off a pinned expression therefore reads no scalar
-/// variable at all, array reads taking their place. An unpinned expression
-/// promises only the latency and ends in whatever the generator draws.
+/// reads the terminal exactly once, at the path's leaf, which is what makes it
+/// usable as a self-contained dependency of a known length -- a loop-carried
+/// recurrence being the reason this type system exists. Everything hanging off
+/// such an expression may read any *other* variable: within the loop the
+/// recurrence belongs to, a variable that is read and not written carries no
+/// dependency from one iteration to the next, so an operand reading it is
+/// available as early as a constant is (whoever pins the expression is
+/// responsible for that disjointness; see 'LoopDependencyTypeSystem'). An
+/// unpinned expression promises only the latency and ends in whatever the
+/// generator draws.
 ///
 /// Nothing here knows what the expression is built *for*: where such
 /// expressions start, what they close through and what their terminal is are
@@ -143,13 +147,13 @@ struct ExpressionLatencyTypingContext {
 /// the array it loads from (see 'discardArrayDimension').
 ///
 /// Everything that hangs off the path (the other operand of each of its
-/// operators) stays a freely generated expression -- bar the scalar reads a
-/// pinned expression rules out -- so programs keep their diversity: only one
-/// path through each expression is prescribed. Because that path may need to be
-/// deeper than an expression would otherwise be allowed to grow, the depth of
-/// everything hanging off it is limited separately (see the constructor's
-/// 'maxOffPathDepth'), which is what keeps a program's size independent of the
-/// latency it is generated for.
+/// operators) stays a freely generated expression -- bar the reads of the
+/// terminal a pinned expression rules out -- so programs keep their diversity:
+/// only one path through each expression is prescribed. Because that path may
+/// need to be deeper than an expression would otherwise be allowed to grow, the
+/// depth of everything hanging off it is limited separately (see the
+/// constructor's 'maxOffPathDepth'), which is what keeps a program's size
+/// independent of the latency it is generated for.
 ///
 /// Delay is only accounted for along the path itself: the combinational paths
 /// walked are its own operators plus whatever comes with them (the masking of
@@ -337,8 +341,8 @@ public:
     return Super::discardConstant(constant, context);
   }
 
-  /// Keeps a pinned expression dependent on its terminal and on nothing else
-  /// (see the class comment).
+  /// Keeps the *path* of a pinned expression dependent on its terminal and on
+  /// nothing else (see the class comment).
   bool discardExistingScalarParameter(
       const ast::ScalarParameter &parameter,
       const ExpressionLatencyTypingContext &context) {
@@ -356,19 +360,30 @@ public:
       // short of the planned latency.
       return parameter.getName() != context.terminal;
 
-    // Off the path but inside a pinned expression: read no scalar variable at
-    // all. The terminal would form a second, shorter path to itself, and any
-    // other variable would make the expression depend on more than the one
-    // variable it promises to.
-    return true;
+    // Off the path but inside a pinned expression: any variable but the
+    // terminal may be read. Reading the terminal again would give it a second
+    // path to itself, of a length nothing here planned, whereas any other
+    // variable is one the enclosing loop does not write -- the
+    // 'LoopDependencyTypeSystem' is what guarantees that, and a variable the
+    // loop only reads carries no dependency from one iteration to the next.
+    //
+    // The one variable that changes per iteration and may still be read here is
+    // the loop's own iteration variable, which the dependency type system
+    // tracks as read rather than written. Reading it is harmless all the same:
+    // it puts the counter's recurrence *into* the expression rather than around
+    // it, so no cycle longer than the planned one is closed.
+    return parameter.getName() == context.terminal;
   }
 
-  /// Discards fresh variables anywhere within a pinned expression: the path's
-  /// leaf must read the (necessarily already existing) terminal, and the freely
-  /// generated parts read no scalar variable at all.
+  /// Discards fresh variables on the path of a pinned expression: its leaf must
+  /// read the (necessarily already existing) terminal. Off the path a fresh
+  /// variable is a fresh kernel parameter, which the loop by construction only
+  /// reads, so it is as good an operand as an existing one -- and a better one
+  /// for what an operand is needed for here, being opaque to the compiler in a
+  /// way no expression the generator writes down can be.
   static bool
   discardFreshScalarParameter(const ExpressionLatencyTypingContext &context) {
-    return !context.terminal.empty();
+    return !context.terminal.empty() && context.plan.has_value();
   }
 
   /// Minimum number of elements of an array a planned path loads from. The path
@@ -624,13 +639,6 @@ public:
   getExpressionProbabilityTable(
       const ExpressionLatencyTypingContext &context) const {
     ProbabilityTable<AbstractTypeSystem::ExpressionKey> table;
-    // Off a path but inside a pinned expression, encourage array reads: they
-    // are the encouraged leaf of the freely generated parts, which read no
-    // scalar variable at all (see 'discardExistingScalarParameter' and
-    // 'ARRAY_READ_WEIGHT').
-    if (!context.terminal.empty() && !context.plan)
-      table[ast::ArrayReadExpression::Tag{}] = ARRAY_READ_WEIGHT;
-
     if (!context.plan || context.plan->isEmpty())
       return table;
 
@@ -676,18 +684,6 @@ protected:
   }
 
 private:
-  /// Weight, relative to the default, given to array reads off a planned path
-  /// but inside a pinned expression, where it makes them the encouraged leaf of
-  /// the freely generated parts (which read no scalar variable at all).
-  ///
-  /// Deliberately not applied on the path itself: the same weight would make
-  /// almost every step of an integer expression a load and leave it with no
-  /// multiplications at all -- which are the very operators the
-  /// '--resource-sharing' target this exists for wants to see shared. Which
-  /// operators the path contains is the plan's business, and the continuation
-  /// weights below are all it needs to be realized.
-  constexpr static std::size_t ARRAY_READ_WEIGHT = 16;
-
   /// Weight, relative to the default, given to the expressions that can make
   /// progress through a plan that still has steps left. Large enough that
   /// ending the path early -- always legal, and left at the default weight --
