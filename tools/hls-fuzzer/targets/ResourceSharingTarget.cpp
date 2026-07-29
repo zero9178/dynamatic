@@ -173,9 +173,31 @@ simulate --timeout {0}
         // the per-loop II values reported by both simulations must match
         // exactly. A mismatch is reported as a bug by exiting with a non-zero
         // exit code.
+        //
+        // The II instrumentation reports one line per loop iteration, so the
+        // per-loop II has to be aggregated here: it is the median of the
+        // intervals between consecutive iterations of one activation. An
+        // activation's first iteration ('iter' 0) is left out, as its interval
+        // spans the gap between two activations and is an interval of neither.
         os << R"sh(
 extract_ii() {
-  grep -oP 'II_INSTRUMENT: II=\K[0-9.]+' "$1/sim/report.txt" | sort
+  # Emit a '<loop> <interval>' line per reported iteration, dropping the first
+  # of every activation; sort the intervals of each loop; keep the median of
+  # each. The result is one '<loop> <median II>' line per loop, in loop order.
+  awk '/II_INSTRUMENT:/ {
+         match($0, /"loop": "[^"]*"/)
+         loop = substr($0, RSTART + 9, RLENGTH - 10)
+         match($0, /"iter": [0-9]+/)
+         iter = substr($0, RSTART + 8, RLENGTH - 8) + 0
+         match($0, /"interval": [0-9]+/)
+         if (RSTART > 0 && iter > 0)
+           print loop, substr($0, RSTART + 12, RLENGTH - 12) + 0
+       }' "$1/sim/report.txt" \
+    | sort -k1,1 -k2,2n \
+    | awk '{ interval[$1, ++count[$1]] = $2 }
+           END { for (loop in count)
+                   print loop, interval[loop, int((count[loop] + 1) / 2)] }' \
+    | sort
 }
 if [ "$(extract_ii out-baseline)" != "$(extract_ii out-resource-sharing)" ]; then
   echo "II mismatch between baseline and resource sharing"

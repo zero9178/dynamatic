@@ -355,9 +355,8 @@ public:
              "decisions locked in to calculate the path delays the MILP "
              "believes are present in the circuit."});
     addFlag({INSTRUMENT_II,
-             "Instrument the generated netlist so that the average initiation "
-             "interval (II) of each innermost loop is reported during "
-             "simulation"});
+             "Instrument the generated netlist so that each loop reports "
+             "the initiation of each of its iterations during simulation"});
     addFlag({INSTRUMENT_STALLS,
              "Instrument the generated netlist with a simulation-only monitor "
              "that reports, on every clock cycle, how many channels are "

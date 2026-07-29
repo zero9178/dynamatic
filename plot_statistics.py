@@ -15,12 +15,12 @@ available, selected by '--mode' and, under '--show', by a live radio button:
 
 Metrics covered:
 
-  * loop activations        (per run: every measured activation window, and
-                             the subset with a measurable II. Always nominal)
+  * II measurements         (per run: every timed activation, and the loops
+                             with a measurable II. Always nominal)
   * II                      (per measured loop, all depths)
   * II                      (innermost loops only)
   * II by loop nesting depth (median II per depth-from-innermost, per run)
-  * loop iteration count    (per measured loop activation window)
+  * loop iteration count    (per timed loop activation)
   * Sharing                 (operations shared per program)
   * channels stalled        (cycles of an average program)
   * channels backpressured  (cycles of an average program)
@@ -333,19 +333,20 @@ def draw_ii_by_depth(ax, data):
 
 
 def draw_activations(ax, runs):
-    """Absolute number of measured loop activations per run, never a share.
+    """Absolute sample counts behind the II panels per run, never a share.
 
-    Two categories, because "how many loops did we measure" has two answers and
-    the II panels quietly use the second one: every activation window the II
-    instrumentation timed, and the subset that ran more than once and so has a
-    measurable II. The gap between the bars is how often a loop body ran
-    exactly once -- a loop the II panels cannot say anything about.
+    Two categories, because the II panels and the iteration panel count
+    different things: the II instrumentation reports every iteration of every
+    activation, from which the iteration panel takes one sample per activation
+    and the II panels take one per *loop* -- and only for a loop that ran an
+    activation of more than one iteration, the shortest that has an interval to
+    measure at all.
 
     This panel is always nominal: it exists to give the other panels' bars a
     denominator, which a percentage would hide.
     """
-    cats = [("all activations", "Iterations"),
-            ("measurable II\n(iter count > 1)", "II")]
+    cats = [("activations timed", "Iterations"),
+            ("loops with a\nmeasurable II", "II")]
     idx = np.arange(len(cats))
     width = 0.40
     offsets = {"random-c": -width / 2, "resource-sharing": +width / 2}
@@ -355,13 +356,13 @@ def draw_activations(ax, runs):
                       label=run, edgecolor=SURFACE, linewidth=0.8, zorder=3)
         ax.bar_label(bars, fontsize=8, color=INK_MUTED, padding=2)
 
-    ax.set_title("Loop activations measured", color=INK, fontsize=11,
+    ax.set_title("II measurements gathered", color=INK, fontsize=11,
                  loc="left", pad=8)
     ax.set_xticks(idx)
     ax.set_xticklabels([label for label, _ in cats], fontsize=8,
                        color=INK_MUTED)
-    ax.set_xlabel("activation windows / run", color=INK_MUTED, fontsize=9)
-    ax.set_ylabel("number of activations", color=INK_MUTED, fontsize=9)
+    ax.set_xlabel("samples / run", color=INK_MUTED, fontsize=9)
+    ax.set_ylabel("number of samples", color=INK_MUTED, fontsize=9)
     ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
     ax.set_axisbelow(True)
     for spine in ("top", "right"):
@@ -399,9 +400,10 @@ def draw_note(ax, runs, stall_totals, mode):
                 "to compare the two. The stall bars have no\n"
                 "nominal reading and stay percentages.\n")
 
-    # 'Iterations' counts every activation window; 'II' only those with a
-    # measurable II. Naming the first one "loops" (as the tool's own dump does)
-    # would undercount random-c's by 7x.
+    # 'Iterations' counts every activation the instrumentation timed, which is
+    # the larger of the two sample sizes ('II' counts loops, once each). Naming
+    # it "loops" would overcount random-c's by 7x, as its loops are re-entered
+    # that much more often.
     sizes = "".join(
         f"{run}:\n    {programs[run]} programs, "
         f"{total(run, 'Iterations')} loop activations,\n"
@@ -519,8 +521,8 @@ def main():
          "loops"),
         ("II_INNERMOST", "Initiation interval (innermost loops)",
          "II (innermost loop)", args.ii_max, "loops"),
-        ("Iterations", "Loop iteration count", "iterations / measured loop",
-         args.iterations_max, "loops"),
+        ("Iterations", "Loop iteration count", "iterations / activation",
+         args.iterations_max, "activations"),
         ("Stalls stalled", "Channels stalled",
          f"% of channels stalled / cycle ({STALL_BIN_WIDTH}-pt bins)",
          None, None),

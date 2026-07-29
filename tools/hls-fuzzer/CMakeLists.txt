@@ -31,6 +31,7 @@ add_llvm_executable(hls-fuzzer
         statistics/ASTStatistic.cpp
         statistics/CFGComplexityStatistic.cpp
         statistics/ExactIIStatistic.cpp
+        statistics/IIReport.cpp
         statistics/IIStatistic.cpp
         statistics/SharingStatistic.cpp
         statistics/StallStatistic.cpp

@@ -192,14 +192,24 @@ TEST(CFGComplexityTest, JSONRoundTripOfEmptyStatistic) {
 // A statistic parsed from JSON has to be mergeable, as that is what the parent
 // process does with every report its workers hand back.
 TEST(IIStatisticTest, JSONRoundTripPreservesHistogramsAndMerges) {
-  // 'II=n/a' marks a window that ran a single iteration: it contributes to the
-  // iteration histogram only. 'depth=1/2' is one level out from the innermost
-  // loop of its nest, 'depth=2/2' is innermost.
+  // The monitors report one line per iteration, interleaved across loops as the
+  // simulator sees them. A loop's II is the median of the intervals within its
+  // activations, so 'once' -- which ran a single iteration and thus opened no
+  // interval -- contributes to the iteration histogram only. 'depth 1 of 2' is
+  // one level out from the innermost loop of its nest, 'depth 2 of 2' is
+  // innermost.
   std::filesystem::path dir = writeSimReport("ii-statistic", R"(
-II_INSTRUMENT: loop=outer depth=1/2 II=4.50 iterations=10
-II_INSTRUMENT: loop=inner depth=2/2 II=1.25 iterations=7
-II_INSTRUMENT: loop=inner depth=2/2 II=1.25 iterations=3
-II_INSTRUMENT: loop=once depth=1/1 II=n/a iterations=1
+# ** Note: II_INSTRUMENT: {"loop": "outer", "depth": 1, "max_depth": 2, "iter": 0, "interval": null}
+# ** Note: II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 0, "interval": 2}
+# ** Note: II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 1, "interval": 1}
+# ** Note: II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 2, "interval": 2}
+# ** Note: II_INSTRUMENT: {"loop": "outer", "depth": 1, "max_depth": 2, "iter": 1, "interval": 4}
+# ** Note: II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 0, "interval": 3}
+# ** Note: II_INSTRUMENT: {"loop": "inner2", "depth": 2, "max_depth": 2, "iter": 0, "interval": null}
+# ** Note: II_INSTRUMENT: {"loop": "inner2", "depth": 2, "max_depth": 2, "iter": 1, "interval": 1}
+# ** Note: II_INSTRUMENT: {"loop": "inner2", "depth": 2, "max_depth": 2, "iter": 2, "interval": 2}
+# ** Note: II_INSTRUMENT: {"loop": "outer", "depth": 1, "max_depth": 2, "iter": 2, "interval": 5}
+# ** Note: II_INSTRUMENT: {"loop": "once", "depth": 1, "max_depth": 1, "iter": 0, "interval": null}
 )");
 
   IIStatistic statistic;
@@ -208,11 +218,23 @@ II_INSTRUMENT: loop=once depth=1/1 II=n/a iterations=1
   IIStatistic parsed = roundTrip(statistic);
   EXPECT_EQ(printed(parsed), printed(statistic));
 
-  // Fractional IIs and the per-depth breakdown both have to come back exactly,
-  // not rounded to the nearest integer.
-  EXPECT_NE(printed(parsed).find("II=1.25: 2 occurrence(s)"), std::string::npos)
+  // 'inner' and 'inner2' both initiate at 1 and 2 cycles, so both sit at a
+  // median of 1.5. Fractional IIs and the per-depth breakdown both have to come
+  // back exactly, not rounded to the nearest integer.
+  EXPECT_NE(printed(parsed).find("II=1.50: 2 occurrence(s)"), std::string::npos)
       << printed(parsed);
   EXPECT_NE(printed(parsed).find("depth 0 (innermost)"), std::string::npos)
+      << printed(parsed);
+  // 'outer' initiates at 4 and 5 cycles, one level out from the innermost loop.
+  EXPECT_NE(printed(parsed).find("II=4.50: 1 occurrence(s)"), std::string::npos)
+      << printed(parsed);
+  // Two single-iteration activations ('inner's second and 'once's only one) and
+  // three of three iterations each.
+  EXPECT_NE(printed(parsed).find("iterations=1: 2 occurrence(s)"),
+            std::string::npos)
+      << printed(parsed);
+  EXPECT_NE(printed(parsed).find("iterations=3: 3 occurrence(s)"),
+            std::string::npos)
       << printed(parsed);
 
   // Merging the parsed statistic must land where merging the original does.
@@ -227,21 +249,26 @@ II_INSTRUMENT: loop=once depth=1/1 II=n/a iterations=1
 }
 
 // How often a loop is activated is a property of the nest around it, not of the
-// II system, so a loop has to count once no matter how many activation windows
-// the monitor reported for it.
-TEST(ExactIIStatisticTest, EachLoopContributesTheMedianOfItsWindows) {
-  // 'inner' is activated four times; its median II is 3, the outlying window of
-  // 9 (too few iterations to reach the steady state) must not move it. 'outer'
-  // is not innermost and 'undrained' was not seen to the end, so both are
-  // dropped entirely.
+// II system, so a loop has to count once no matter how many iterations the
+// monitor reported for it.
+TEST(ExactIIStatisticTest, EachLoopContributesTheMedianOfItsIntervals) {
+  // 'inner' is activated twice and initiates at 3 cycles throughout, save for
+  // the short second activation that never reaches the steady state: its median
+  // stays 3. 'outer' is not innermost and 'once' never opened an interval, so
+  // both are dropped entirely.
   std::filesystem::path dir = writeSimReport("exact-ii-statistic", R"(
-II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
-II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
-II_INSTRUMENT: loop=inner drained=true depth=2/2 II=3.00 iterations=8
-II_INSTRUMENT: loop=inner drained=true depth=2/2 II=9.00 iterations=2
-II_INSTRUMENT: loop=outer drained=true depth=1/2 II=20.00 iterations=4
-II_INSTRUMENT: loop=undrained drained=false depth=1/1 II=17.00 iterations=4
-II_INSTRUMENT: loop=other drained=true depth=1/1 II=5.00 iterations=9
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 0, "interval": null}
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 1, "interval": 3}
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 2, "interval": 3}
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 3, "interval": 3}
+II_INSTRUMENT: {"loop": "outer", "depth": 1, "max_depth": 2, "iter": 0, "interval": 7}
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 0, "interval": 4}
+II_INSTRUMENT: {"loop": "inner", "depth": 2, "max_depth": 2, "iter": 1, "interval": 9}
+II_INSTRUMENT: {"loop": "outer", "depth": 1, "max_depth": 2, "iter": 1, "interval": 20}
+II_INSTRUMENT: {"loop": "once", "depth": 1, "max_depth": 1, "iter": 0, "interval": 2}
+II_INSTRUMENT: {"loop": "other", "depth": 1, "max_depth": 1, "iter": 0, "interval": null}
+II_INSTRUMENT: {"loop": "other", "depth": 1, "max_depth": 1, "iter": 1, "interval": 5}
+II_INSTRUMENT: {"loop": "other", "depth": 1, "max_depth": 1, "iter": 2, "interval": 5}
 )");
 
   ExactIIStatistic statistic;
@@ -257,6 +284,8 @@ II_INSTRUMENT: loop=other drained=true depth=1/1 II=5.00 iterations=9
       << out;
   EXPECT_EQ(out.find("achieved II=9.00"), std::string::npos) << out;
   EXPECT_NE(out.find("distance=0.00: 1 occurrence(s)"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("distance=2.00: 1 occurrence(s)"), std::string::npos)
       << out;
 
   EXPECT_EQ(printed(roundTrip(statistic)), out);

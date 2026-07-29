@@ -1,49 +1,34 @@
 // RUN: dynamatic-opt --lower-handshake-to-hw=instrument-ii=true %s | FileCheck %s
 
-// A loop's recurrence channels are the muxes carrying a value from one of *its*
-// iterations to the next, which for a nest means each loop gets exactly its own.
-//
-// 'muxOuter' selects between a value from outside the nest and one fed back by
-// the outer latch, so it is the outer loop's recurrence channel. It sits in a
-// block the inner loop does not span, so the inner loop does not observe it.
-//
-// 'muxInner' selects between the value the outer loop's iteration produced and
-// one fed back by the inner latch, so it is the inner loop's. The inner loop's
-// block *is* part of the outer loop, but both of the mux's operands come from
-// within the outer loop -- it carries nothing from one outer iteration to the
-// next -- so the outer loop does not observe it either.
+// In a nest, each loop observes exactly its own header muxes: they are found
+// by walking the fan-out of each loop's own control merge index, so
+// 'muxOuter' (fired by the outer merge) belongs to the outer loop's monitor
+// and 'muxInner' (fired by the inner merge) to the inner one's, without ever
+// classifying where the muxes' data operands come from. Both selects here
+// feed their mux directly from the merge, so the observed channel is the
+// index output itself.
 
 // CHECK-LABEL:   hw.module @nestedLoops
-// CHECK:           %[[REC_OUTER:.*]] = hw.instance "muxOuter"
-// CHECK:           %[[ENTRY_OUTER:.*]], %{{.*}} = hw.instance "control_merge0"
-// CHECK:           %[[REC_INNER:.*]] = hw.instance "muxInner"
-// CHECK:           %[[BACK_INNER:.*]], %[[EXIT_INNER:.*]] = hw.instance "cond_brInnerCtrl"
-// CHECK:           %[[BACK_OUTER:.*]], %[[EXIT_OUTER:.*]] = hw.instance "cond_brOuterCtrl"
+// CHECK:           %{{.*}}, %[[SEL_OUTER:.*]] = hw.instance "control_merge0"
+// CHECK:           %{{.*}}, %[[SEL_INNER:.*]] = hw.instance "control_merge1"
 
-// The outer loop observes only 'muxOuter'.
-// CHECK:           hw.instance "ii_monitor_control_merge0" @ii_monitor_1_2_32(
-// CHECK-SAME:        backedge: %[[BACK_OUTER]]
-// CHECK-SAME:        exit: %[[EXIT_OUTER]]
-// CHECK-SAME:        rec0: %[[REC_OUTER]]
+// The outer loop observes only 'muxOuter's select.
+// CHECK:           hw.instance "ii_monitor_control_merge0" @ii_monitor_control_merge0(
+// CHECK-SAME:        sel0: %[[SEL_OUTER]]
 // CHECK-SAME:      ) -> ()
 
-// The inner loop observes only 'muxInner'.
-// CHECK:           hw.instance "ii_monitor_control_merge1" @ii_monitor_2_2_32(
-// CHECK-SAME:        entry: %[[ENTRY_OUTER]]
-// CHECK-SAME:        backedge: %[[BACK_INNER]]
-// CHECK-SAME:        exit: %[[EXIT_INNER]]
-// CHECK-SAME:        rec0: %[[REC_INNER]]
+// The inner loop observes only 'muxInner's select.
+// CHECK:           hw.instance "ii_monitor_control_merge1" @ii_monitor_control_merge1(
+// CHECK-SAME:        sel0: %[[SEL_INNER]]
 // CHECK-SAME:      ) -> ()
 
-// CHECK:         hw.module.extern @ii_monitor_1_2_32(
-// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
-// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
-// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.control<>
-// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.channel<i32>
-// CHECK-SAME:      attributes {hw.name = "ii_monitor", hw.parameters = {LOOP_DEPTH = 1 : ui32, LOOP_MAX_DEPTH = 2 : ui32}}
+// CHECK:         hw.module.extern @ii_monitor_control_merge0(
+// CHECK-SAME:      in %{{[[:alnum:]]+}} : !handshake.channel<i1>
+// CHECK-SAME:      in %{{[[:alnum:]]+}} : i1
+// CHECK-SAME:      attributes {hw.name = "ii_monitor", hw.parameters = {INIT_SELECTS = "[0]", LOOP_DEPTH = 1 : ui32, LOOP_MAX_DEPTH = 2 : ui32}}
 
-// CHECK:         hw.module.extern @ii_monitor_2_2_32(
-// CHECK-SAME:      attributes {hw.name = "ii_monitor", hw.parameters = {LOOP_DEPTH = 2 : ui32, LOOP_MAX_DEPTH = 2 : ui32}}
+// CHECK:         hw.module.extern @ii_monitor_control_merge1(
+// CHECK-SAME:      attributes {hw.name = "ii_monitor", hw.parameters = {INIT_SELECTS = "[0]", LOOP_DEPTH = 2 : ui32, LOOP_MAX_DEPTH = 2 : ui32}}
 
 module {
   handshake.func @nestedLoops(%arg0: !handshake.channel<i32>, %arg1: !handshake.channel<i32>, %arg2: !handshake.control<>, ...) -> !handshake.control<> attributes {argNames = ["in0", "in1", "start"], resNames = ["end"]} {

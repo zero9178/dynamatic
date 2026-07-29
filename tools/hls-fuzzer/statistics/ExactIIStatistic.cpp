@@ -1,103 +1,36 @@
 #include "ExactIIStatistic.h"
+#include "IIReport.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Format.h"
-#include "llvm/Support/LineIterator.h"
-#include "llvm/Support/MemoryBuffer.h"
 
-#include <map>
 #include <optional>
 
 using namespace dynamatic;
 
 void ExactIIStatistic::update(std::size_t wanted,
                               const std::filesystem::path &outputDir) {
-  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
-      llvm::MemoryBuffer::getFile((outputDir / "sim" / "report.txt").string());
-  if (!buffer)
-    return;
-
-  // The 'ii_monitor' reports each measured loop activation window with a line
-  // of the form:
-  //   'II_INSTRUMENT: loop=<path> drained=<bool> depth=<d>/<m> II=<int|n/a>
-  //   IIctrl=<float|n/a> iterations=<int>'
-  // where 'II' is measured on the loop's recurrence channels -- the shortest
-  // interval each of them was fired at, maximized over them -- and 'depth' is
-  // the loop's nesting depth 'd' and the deepest depth 'm' reachable in its
-  // nest. An innermost loop is one for which 'd == m'; only those are expected
-  // to meet the wanted II (see 'ExactIITypeSystem').
-  //
-  // A window that fired no recurrence channel twice reports 'II=n/a' and is
-  // skipped: a loop that carries nothing from one iteration to the next (which
-  // the type system does not attempt to give an II) has no II to compare
-  // against, and neither has a window of a single iteration.
-  //
-  // The windows of one loop are collected here and only summarized into the
-  // histograms below, so that a loop counts once no matter how often it was
-  // activated. 'loop=<path>' is the loop's hierarchical instance path and thus
-  // identifies it within the program.
-  std::map<llvm::StringRef, Histogram<double>> windowsByLoop;
-  for (llvm::line_iterator it(**buffer, /*SkipBlanks=*/true); !it.is_at_eof();
-       ++it) {
-    llvm::StringRef ref = *it;
-    if (!ref.contains("II_INSTRUMENT:"))
+  // The II instrumentation reports one line per loop iteration; 'parseIIReport'
+  // gathers those into one entry per loop, whose achieved II is the median of
+  // the intervals its iterations were taken in at.
+  for (const LoopIIReport &report : parseIIReport(outputDir)) {
+    // Only innermost loops are expected to meet the wanted II: an outer loop's
+    // II is dominated by its inner loop's execution rather than by any
+    // recurrence (see 'ExactIITypeSystem').
+    if (!report.isInnermost())
       continue;
 
-    // Returns the whitespace-delimited value following 'key=' (with 'key='
-    // included in the argument), or nullopt if 'key=' does not appear.
-    auto field = [&](llvm::StringRef key) -> std::optional<llvm::StringRef> {
-      size_t pos = ref.find(key);
-      if (pos == llvm::StringRef::npos)
-        return std::nullopt;
-      return ref.drop_front(pos + key.size()).take_until([](char c) {
-        return c == ' ';
-      });
-    };
-
-    // Keep only innermost loops (depth 'd' equal to the deepest depth 'm').
-    std::optional<llvm::StringRef> depthField = field("depth=");
-    if (!depthField)
-      continue;
-    auto [depthStr, maxStr] = depthField->split('/');
-    unsigned depth = 0, maxDepth = 0;
-    if (depthStr.getAsInteger(10, depth) || maxStr.getAsInteger(10, maxDepth) ||
-        depth != maxDepth)
+    // A loop no activation of which ran two or more iterations has no interval
+    // to measure an II from, and nothing to compare against the wanted one.
+    // Neither has a loop that carries nothing from one iteration to the next,
+    // which the type system does not attempt to give an II and which the
+    // monitor reports no interval for.
+    std::optional<double> ii = report.achievedII();
+    if (!ii)
       continue;
 
-    // A window the monitor could not see to the end of ('drained=false') is
-    // missing however many of its intervals had yet to arrive, so the shortest
-    // one it saw may not be the shortest the loop has. Such a window can only
-    // report an II that is too large and is dropped.
-    std::optional<llvm::StringRef> drainedField = field("drained=");
-    if (drainedField && *drainedField != "true")
-      continue;
-
-    // 'II=n/a' (no recurrence channel fired twice) fails to parse as a double
-    // and is skipped.
-    std::optional<llvm::StringRef> iiField = field("II=");
-    if (!iiField)
-      continue;
-    double ii = 0.0;
-    if (iiField->getAsDouble(ii))
-      continue;
-
-    std::optional<llvm::StringRef> loopField = field("loop=");
-    if (!loopField)
-      continue;
-
-    windowsByLoop[*loopField].add(ii);
-  }
-
-  // One sample per loop: the median over its activation windows. Taking the
-  // median rather than every window keeps a loop that a surrounding loop
-  // activates a hundred times from outweighing a loop that runs once, and
-  // discards the windows in which the loop happened to run too few iterations
-  // to reach its steady-state II.
-  for (const auto &[loop, windows] : windowsByLoop) {
-    double ii = windows.median();
-    achievedByWanted[wanted].add(ii);
-    distances.add(ii - static_cast<double>(wanted));
+    achievedByWanted[wanted].add(*ii);
+    distances.add(*ii - static_cast<double>(wanted));
   }
 }
 

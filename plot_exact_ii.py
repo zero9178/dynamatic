@@ -14,10 +14,11 @@ and generates its loops for it) and draws the "Exact II" statistic:
                             innermost loops, regardless of which II they were
                             built for. A spike at 0 is the fraction of loops the
                             II system realizes exactly. Distances can go
-                            negative: the achieved II is an average over an
-                            activation window, so a loop that runs only a few
-                            iterations need not reach the steady-state II its
-                            recurrence bounds it to from below.
+                            negative: the achieved II is the median over the
+                            loop's measured iteration-to-iteration intervals, so
+                            a loop that runs only a few iterations need not
+                            reach the steady-state II its recurrence bounds it
+                            to from below.
 
 Only innermost loops are covered: an outer loop's II is dominated by its inner
 loop's execution rather than by any recurrence, so it is not expected to meet
@@ -58,9 +59,9 @@ def histogram(entries):
 def rounded_histogram(entries):
     """Counter(int bin -> count) from a histogram of fractional values.
 
-    Achieved IIs and distances are measured averages and so are fractional; they
-    are bucketed into width-1 bins centered on integers (2.13 -> 2) to be
-    plottable, the same way plot_statistics.py buckets IIs.
+    Achieved IIs and distances are medians over measured intervals and so can be
+    fractional; they are bucketed into width-1 bins centered on integers
+    (2.13 -> 2) to be plottable, the same way plot_statistics.py buckets IIs.
     """
     counts = Counter()
     for entry in entries:

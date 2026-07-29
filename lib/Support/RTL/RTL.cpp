@@ -281,35 +281,6 @@ static std::string getBitwidthString(Type type) {
   return std::to_string(handshake::getHandshakeTypeBitWidth(type));
 }
 
-/// Inputs of an 'ii_monitor' preceding its recurrence channels (the entry,
-/// back-edge and exit channels) and following them (the clock and reset). Kept
-/// in sync with 'getOrCreateIIMonitorExtern' in 'HandshakeToHW.cpp', which
-/// builds the port list.
-static constexpr unsigned II_MONITOR_LEADING_INPUTS = 3;
-static constexpr unsigned II_MONITOR_TRAILING_INPUTS = 2;
-
-/// Serializes what 'serialize' returns for each of an 'ii_monitor's recurrence
-/// channels as a Python list literal (e.g. "'[32, 0]'"), which is how the
-/// generator receives a parameter with one value per channel.
-static std::string
-serializeIIMonitorRecurrences(hw::ModuleType &modType,
-                              llvm::function_ref<std::string(Type)> serialize) {
-  unsigned numInputs = modType.getNumInputs();
-  assert(numInputs >= II_MONITOR_LEADING_INPUTS + II_MONITOR_TRAILING_INPUTS &&
-         "II monitor must at least have its entry, back-edge and exit channels "
-         "and its clock and reset");
-
-  std::string value;
-  llvm::raw_string_ostream os(value);
-  os << "'[";
-  llvm::interleaveComma(
-      llvm::seq(II_MONITOR_LEADING_INPUTS,
-                numInputs - II_MONITOR_TRAILING_INPUTS),
-      os, [&](unsigned idx) { os << serialize(modType.getInputType(idx)); });
-  os << "]'";
-  return os.str();
-}
-
 LogicalResult RTLMatch::registerParameters(hw::HWModuleExternOp &modOp) {
   auto handshakeOp =
       modOp->template getAttrOfType<StringAttr>(RTL_NAME_ATTR_NAME).getValue();
@@ -545,27 +516,37 @@ RTLMatch::registerExtraSignalParameters(hw::HWModuleExternOp &modOp,
     serializedParams["EXTRA_SIGNALS"] =
         serializeExtraSignals(modType.getOutputType(0));
   } else if (handshakeOp == "ii_monitor") {
-    // The II monitor passively observes three control channels of a loop: the
-    // entry channel (input 0), the back-edge channel (input 1) and the loop-exit
-    // channel (input 2). It does not use their extra signals, but it must still
-    // declare matching ports so the instantiation in the parent module is
-    // well-formed when the observed channels carry extra signals (e.g. under
-    // speculation).
-    serializedParams["ENTRY_EXTRA_SIGNALS"] =
-        serializeExtraSignals(modType.getInputType(0));
-    serializedParams["BACKEDGE_EXTRA_SIGNALS"] =
-        serializeExtraSignals(modType.getInputType(1));
-    serializedParams["EXIT_EXTRA_SIGNALS"] =
-        serializeExtraSignals(modType.getInputType(2));
-    // The remaining inputs, save for the trailing clock and reset, are the
-    // loop's recurrence channels. Unlike the three above these carry data, so
-    // their widths must be declared as well. Both are serialized as a list, one
-    // element per channel, which is also what tells the generator how many
-    // there are.
-    serializedParams["REC_EXTRA_SIGNALS"] =
-        serializeIIMonitorRecurrences(modType, serializeExtraSignalsInner);
-    serializedParams["REC_BITWIDTHS"] =
-        serializeIIMonitorRecurrences(modType, getBitwidthString);
+    // The II monitor passively observes the select channels of a loop's header
+    // muxes. The monitor only uses the channels' data, but it must declare
+    // ports matching every observed channel so the instantiation in the parent
+    // module is well-formed when a channel carries extra signals (e.g. under
+    // speculation). Each parameter is serialized as a list with one element per
+    // channel, which is also what tells the generator how many of them there
+    // are.
+    SmallVector<Type> selTypes;
+    for (unsigned idx = 0, numInputs = modType.getNumInputs(); idx < numInputs;
+         ++idx) {
+      StringRef portName = modType.getInputName(idx);
+      if (portName.starts_with("sel"))
+        selTypes.push_back(modType.getInputType(idx));
+    }
+
+    // Serializes what 'serialize' returns for each of 'types' as a Python list
+    // literal (e.g. "'[32, 0]'").
+    auto serializeList = [](ArrayRef<Type> types,
+                            llvm::function_ref<std::string(Type)> serialize) {
+      std::string value;
+      llvm::raw_string_ostream os(value);
+      os << "'[";
+      llvm::interleaveComma(types, os,
+                            [&](Type type) { os << serialize(type); });
+      os << "]'";
+      return value;
+    };
+    serializedParams["SEL_BITWIDTHS"] =
+        serializeList(selTypes, getBitwidthString);
+    serializedParams["SEL_EXTRA_SIGNALS"] =
+        serializeList(selTypes, serializeExtraSignalsInner);
   } else if (
       // clang-format off
       handshakeOp == "handshake.mem_controller" ||

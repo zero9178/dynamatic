@@ -29,14 +29,18 @@ namespace dynamatic {
 /// and its distribution is the accuracy of the II system. A positive distance
 /// is latency buffer placement or control added on top of the recurrence; a
 /// negative one shows up too, since a loop that runs only a few iterations need
-/// not reach the steady-state II its recurrence bounds it to from below.
+/// not reach the steady-state II its recurrence bounds it to from below, and
+/// the median is over intervals that include such an activation's.
 ///
-/// A loop contributes exactly one sample, the median II over its activation
-/// windows, however often it was activated. The number of activations is a
-/// property of the loop nest around it, not of the II system, so counting each
-/// window separately would weight a program's loops by their enclosing trip
-/// counts and make the histograms a measure of the generated nesting as much as
-/// of the achieved II.
+/// A loop contributes exactly one sample, the median of the intervals its
+/// iterations were taken in at, however often it was activated. The number of
+/// activations is a property of the loop nest around it, not of the II system,
+/// so counting each activation separately would weight a program's loops by
+/// their enclosing trip counts and make the histograms a measure of the
+/// generated nesting as much as of the achieved II. The median rather than the
+/// mean because it is the interval the loop typically initiates at, unmoved by
+/// the outliers a real run produces (an activation's warm-up, an iteration held
+/// up by memory contention or a shared unit).
 ///
 /// Requires the flow to have been compiled with '--instrument-ii', which
 /// produces the achieved II.

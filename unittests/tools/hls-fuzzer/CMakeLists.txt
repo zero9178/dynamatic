@@ -3,6 +3,7 @@ add_executable(
   TEST_SUITE.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/CFGComplexityStatistic.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/ExactIIStatistic.cpp
+  ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/IIReport.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/IIStatistic.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/statistics/StallStatistic.cpp
   ${CMAKE_SOURCE_DIR}/tools/hls-fuzzer/LimitTypeSystem.cpp
